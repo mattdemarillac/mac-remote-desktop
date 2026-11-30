@@ -1,0 +1,30 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    # macOS: the helper is Swift (ScreenCaptureKit, VideoToolbox, CoreAudio), so its tests need the real frameworks.
+    # No Screen Recording permission is needed: the end-to-end test (npm run test:e2e) is the only one that captures the screen.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: accel/server/package-lock.json
+      - name: Build the native helper
+        run: ./accel/build-host.sh
+      - name: Install server dependencies
+        working-directory: accel/server
+        run: npm ci --no-audit --no-fund
+      - name: Unit tests with a coverage floor
+        working-directory: accel/server
+        run: npm test

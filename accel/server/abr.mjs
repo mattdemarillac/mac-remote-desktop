@@ -84,3 +84,7 @@ export const QUALITIES = ['low', 'auto', 'sharp', 'max'];
 export function abrFor(quality, base) {
   return new Abr(PRESETS[quality] || base);
 }
+
+// Bitrate for the one high-quality keyframe sent when the picture goes still (text turns crisp). Off on low and auto.
+export const REFINE = { low: 0, auto: 0, sharp: 20_000_000, max: 40_000_000 };
+export const SCREEN_WIDTHS = { normal: 0, large: 1600, larger: 1440, largest: 1280 };  // points the Mac screen looks like

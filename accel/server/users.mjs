@@ -8,6 +8,7 @@
 // Set PUBLIC_URL (and DATA_DIR) the same way the server has them.
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { typeInto } from './prompt.mjs';
 import { createAuth, addUser, setPassword, removeUser, listUsers, resetTwoFactor } from './auth.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -21,15 +22,14 @@ function readHidden(prompt) {
       let d = ''; process.stdin.on('data', (c) => (d += c)).on('end', () => resolve(d.split('\n')[0]));
       return;
     }
+    process.stdin.setRawMode(true); process.stdin.resume(); process.stdin.setEncoding('utf8');  // hide input before the prompt appears, so early or pasted keys are never echoed
     process.stdout.write(prompt);
-    process.stdin.setRawMode(true); process.stdin.resume(); process.stdin.setEncoding('utf8');
     let s = '';
     const onData = (ch) => {
-      for (const c of ch) {
-        if (c === '\r' || c === '\n') { process.stdin.setRawMode(false); process.stdin.pause(); process.stdin.off('data', onData); process.stdout.write('\n'); return resolve(s); }
-        if (c === '\u0003') { process.stdout.write('\n'); process.exit(130); }
-        if (c === '\u007f' || c === '\b') s = s.slice(0, -1); else s += c;
-      }
+      const r = typeInto(s, ch);
+      s = r.text;
+      if (r.cancelled) { process.stdout.write('\n'); process.exit(130); }
+      if (r.done) { process.stdin.setRawMode(false); process.stdin.pause(); process.stdin.off('data', onData); process.stdout.write('\n'); resolve(s); }
     };
     process.stdin.on('data', onData);
   });

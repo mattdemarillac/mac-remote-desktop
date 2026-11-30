@@ -73,11 +73,11 @@ export async function createAuth({ dataDir, publicUrl }) {
 
 // ---- account management (command line only) ----
 const fakeEmail = (name) => `${name}@macrd.invalid`;  // Better Auth wants an email; this one is never used
-const NAME = /^[a-z0-9][a-z0-9._-]{1,31}$/;
+const NAME = /^[a-z0-9][a-z0-9._]{1,31}$/;  // what the sign-in library's username plugin accepts (no hyphen)
 
 export async function addUser(auth, name, password) {
   name = name.toLowerCase();
-  if (!NAME.test(name)) throw new Error('username: 2-32 characters, lowercase letters, digits, . _ -');
+  if (!NAME.test(name)) throw new Error('username: 2-32 characters, lowercase letters, digits, . _');
   if (password.length < MIN_PASSWORD) throw new Error(`password must be at least ${MIN_PASSWORD} characters`);
   const ctx = await auth.$context;
   if (await ctx.internalAdapter.findUserByEmail(fakeEmail(name))) throw new Error(`user "${name}" already exists`);

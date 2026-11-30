@@ -5,9 +5,11 @@
   "main": "server.mjs",
   "scripts": {
     "start": "node server.mjs",
-    "test": "node --test abr.test.mjs rtp.test.mjs && node selftest.mjs",
+    "test": "node --test --experimental-test-coverage --test-coverage-lines=95 --test-coverage-branches=90 --test-coverage-functions=80 --test-coverage-exclude='**/*.test.mjs' --test-coverage-exclude='selftest.mjs' --test-coverage-exclude='fixtures/**'",
     "users": "node users.mjs",
-    "build": "../build-host.sh"
+    "build": "../build-host.sh",
+    "test:e2e": "node selftest.mjs",
+    "test:all": "npm test && npm run test:e2e"
   },
   "type": "module",
   "dependencies": {

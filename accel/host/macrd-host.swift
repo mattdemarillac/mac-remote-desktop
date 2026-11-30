@@ -12,6 +12,12 @@
 //       stdin: [u16 BE len][Opus packet] ... decoded and played to the output device whose name contains NAME
 //       (default "BlackHole", a virtual device meeting apps can pick as their microphone). Exits 3 if no such device.
 //   macrd-host devices     JSON list of audio output devices
+//   macrd-host clip-guard [--pasteboard NAME] [--poll MS]
+//       Keeps the Mac clipboard Mac-only while a viewer is connected. With Handoff / Universal Clipboard on, macOS copies what you
+//       copied on the iPad onto the Mac clipboard (marked com.apple.is-remote-clipboard). This puts back what was last copied on the
+//       Mac (or clears the clipboard if there was nothing), so Cmd+V pastes Mac content. Exits when stdin closes.
+//   macrd-host clip-get|clip-set [--pasteboard NAME] [--text T] [--remote]   inspect / write a clipboard (tests use a private NAME)
+//   macrd-host selftest    Opus encode/decode round trip on a generated tone (no hardware, no permissions); prints JSON, exit 1 on failure
 //   macrd-host input [--display ID]
 //       Reads JSON lines on stdin and injects mouse/keyboard/scroll/text through CGEvent.
 //       Needs Accessibility permission for the launching process.
@@ -25,6 +31,7 @@ import ApplicationServices
 import AudioToolbox
 import AVFoundation
 import CoreAudio
+import AppKit
 
 func log(_ s: String) { FileHandle.standardError.write((s + "\n").data(using: .utf8)!) }
 func nowUs() -> UInt64 { DispatchTime.now().uptimeNanoseconds / 1000 }
@@ -291,6 +298,90 @@ func outputDevices() -> [(id: AudioDeviceID, name: String)] {
         res.append((id, n as String))
     }
     return res
+}
+
+/// Encode one second of a 1 kHz stereo tone to Opus and decode it again: checks the codec path without any hardware.
+func runSelfTest() {
+    guard let enc = OpusCodec(encode: true), let dec = OpusCodec(encode: false) else { print("{\"ok\":false,\"error\":\"opus codec unavailable\"}"); exit(1) }
+    let total = 50, n = OpusCodec.frames
+    var bytes = 0, out: [Float] = []
+    for p in 0..<total {
+        var pcm = [Float](repeating: 0, count: n * 2)
+        for i in 0..<n { let v = Float(0.5 * sin(2.0 * Double.pi * 1000.0 * Double(p * n + i) / 48000.0)); pcm[i * 2] = v; pcm[i * 2 + 1] = v }
+        guard let pkt = pcm.withUnsafeBufferPointer({ enc.encode($0.baseAddress!) }) else { print("{\"ok\":false,\"error\":\"encode failed at \(p)\"}"); exit(1) }
+        bytes += pkt.count
+        guard let back = dec.decode(pkt) else { print("{\"ok\":false,\"error\":\"decode failed at \(p)\"}"); exit(1) }
+        out.append(contentsOf: back)
+    }
+    // look at the second half, after the codec has settled: zero crossings give the frequency, RMS gives the level
+    let half = Array(out[(out.count / 2)...]).enumerated().filter { $0.offset % 2 == 0 }.map { $0.element }
+    var crossings = 0
+    for i in 1..<half.count where (half[i - 1] < 0) != (half[i] < 0) { crossings += 1 }
+    let freq = Double(crossings) / 2.0 / (Double(half.count) / 48000.0)
+    let rms = (half.reduce(0) { $0 + Double($1 * $1) } / Double(half.count)).squareRoot()
+    let ok = abs(freq - 1000) < 40 && rms > 0.25 && rms < 0.45
+    print("{\"ok\":\(ok),\"packets\":\(total),\"avgBytes\":\(bytes / total),\"freq\":\(Int(freq)),\"rms\":\(String(format: "%.3f", rms))}")
+    exit(ok ? 0 : 1)
+}
+
+
+// MARK: - clipboard guard (keep Universal Clipboard from putting iPad content on the Mac clipboard)
+
+let remoteClipboardType = NSPasteboard.PasteboardType("com.apple.is-remote-clipboard")
+func pasteboard(named n: String) -> NSPasteboard { n.isEmpty ? NSPasteboard.general : NSPasteboard(name: NSPasteboard.Name(n)) }
+func isRemoteClipboard(_ pb: NSPasteboard) -> Bool { (pb.types ?? []).contains(remoteClipboardType) }
+
+typealias PasteboardSnapshot = [[(NSPasteboard.PasteboardType, Data)]]
+/// Every item and type on the clipboard (nil if it is empty or unreasonably large).
+func snapshot(_ pb: NSPasteboard) -> PasteboardSnapshot? {
+    var total = 0
+    let items: PasteboardSnapshot = (pb.pasteboardItems ?? []).map { item in
+        item.types.compactMap { t in
+            guard t != remoteClipboardType, let d = item.data(forType: t) else { return nil }
+            total += d.count; return (t, d)
+        }
+    }.filter { !$0.isEmpty }
+    return items.isEmpty || total > 20_000_000 ? nil : items
+}
+func restore(_ snap: PasteboardSnapshot, to pb: NSPasteboard) {
+    pb.clearContents()
+    pb.writeObjects(snap.map { entries in let i = NSPasteboardItem(); for (t, d) in entries { i.setData(d, forType: t) }; return i })
+}
+
+func runClipGuard() {
+    let pb = pasteboard(named: opt("pasteboard", ""))
+    let interval = (Double(opt("poll", "100")) ?? 100) / 1000
+    var lastLocal: PasteboardSnapshot?
+    var seen = -1
+    func check() {
+        guard pb.changeCount != seen else { return }
+        if isRemoteClipboard(pb) {
+            if let l = lastLocal { restore(l, to: pb); log("clipboard guard: ignored iPad clipboard, kept the Mac's own") }
+            else { pb.clearContents(); log("clipboard guard: ignored iPad clipboard (the Mac had nothing of its own)") }
+        } else { lastLocal = snapshot(pb) ?? lastLocal }
+        seen = pb.changeCount
+    }
+    check()
+    log("clipboard guard on")
+    let t = Timer(timeInterval: interval, repeats: true) { _ in check() }
+    RunLoop.main.add(t, forMode: .common)
+    DispatchQueue.global().async { while readLine() != nil {}; exit(0) }  // parent closed stdin
+    RunLoop.main.run()
+}
+
+func runClipGet() {
+    let pb = pasteboard(named: opt("pasteboard", ""))
+    let text = (pb.string(forType: .string) ?? "").replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"").replacingOccurrences(of: "\n", with: "\\n")
+    print("{\"remote\":\(isRemoteClipboard(pb)),\"text\":\"\(text)\",\"changeCount\":\(pb.changeCount)}")
+}
+
+func runClipSet() {
+    let pb = pasteboard(named: opt("pasteboard", ""))
+    if args.contains("--release") { pb.releaseGlobally(); return }  // drop a private test clipboard
+    let i = NSPasteboardItem()
+    i.setString(opt("text", ""), forType: .string)
+    if args.contains("--remote") { i.setData(Data(), forType: remoteClipboardType) }
+    pb.clearContents(); pb.writeObjects([i])
 }
 
 func runDevices() {
@@ -582,10 +673,14 @@ case "capture": runCapture()
 case "input": runInput()
 case "audio-out": runAudioOut()
 case "devices": runDevices()
+case "selftest": runSelfTest()
+case "clip-guard": runClipGuard()
+case "clip-get": runClipGet()
+case "clip-set": runClipSet()
 case "displays":
     var n: UInt32 = 0; var ids = [CGDirectDisplayID](repeating: 0, count: 8)
     CGGetActiveDisplayList(8, &ids, &n)
     for i in 0..<Int(n) { let b = CGDisplayBounds(ids[i]); print(ids[i], Int(b.width), Int(b.height), CGDisplayIsMain(ids[i]) != 0 ? "main" : "") }
 default:
-    log("usage: macrd-host capture|input|displays [options]"); exit(64)
+    log("usage: macrd-host capture|input|audio-out|clip-guard|devices|displays|check|trust|selftest [options]"); exit(64)
 }

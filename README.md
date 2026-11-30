@@ -79,6 +79,12 @@ brew install blackhole-2ch      # asks for your Mac password
 
 Then in Zoom, Meet or Teams on the Mac, choose **BlackHole 2ch** as the microphone. On the iPad tap **Mic** and allow the microphone. Your voice goes iPad > Mac > meeting. Tap Mic again to stop. The camera is not sent.
 
+## Copy and paste
+
+Text copies both ways. **Cmd+V** on the iPad keyboard pastes what is on the iPad clipboard into the Mac. **Cmd+C** or **Cmd+X** puts what you copied on the Mac onto the iPad clipboard. The **Copy** and **Paste** buttons in the top bar do the same by touch. iOS may show a small "Paste" bubble the first time. Text only, up to 200 KB.
+
+Keyboard shortcuts stay on the Mac: Cmd+C copies and Cmd+V pastes the Mac's own clipboard. With Handoff (Universal Clipboard) on, macOS would otherwise put what you last copied on the iPad onto the Mac clipboard. While someone is connected, a small guard ignores that and keeps the Mac's own content (set `CLIP_GUARD=0` to turn it off). With nobody connected nothing changes.
+
 ## Managing accounts
 
 ```sh
@@ -128,8 +134,9 @@ Set these before running the installer, for example `FPS=30 ./accel/install.sh`.
 ## Notes
 
 - Everything runs only while you are logged in, and the Mac must stay awake.
-- One viewer at a time. No clipboard sync or camera yet.
-- Remove the login agent with `./accel/install.sh --uninstall`. Run the tests with `cd accel/server && npm test`.
+- One viewer at a time. No camera, and the clipboard carries text only.
+- Remove the login agent with `./accel/install.sh --uninstall`.
+- Tests: `cd accel/server && npm test` runs the unit tests (about 10 seconds, no permissions, fails if coverage drops). `npm run test:e2e` also starts the server, captures your real screen and checks video, sound, input and sign-in end to end (needs Screen Recording).
 
 ## License
 

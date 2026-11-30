@@ -99,6 +99,7 @@ function connect() {
     } else if (m.type === 'ice') pc.addIceCandidate({ candidate: m.candidate, sdpMid: m.mid }).catch(() => {});
     else if (m.type === 'route') { route = m.route; $('#route').className = m.route; }
     else if (m.type === 'perm') permBanner(m);
+    else if (m.type === 'clip') clipFromServer(m);
     else if (m.type === 'audio') { micAvailable = m.mic; micDevice = m.device || micDevice; if (!m.mic && micTrack) { micOff(); notice(`The Mac has no "${micDevice}" audio device for the microphone.`); } }
     else if (m.type === 'status') { status = m; renderHud(); }
   };
@@ -163,15 +164,9 @@ function statsLoop() {
     if (!pc) return;
     let s; try { s = (await pc.getStats()); } catch { return; }
     let r, a; s.forEach((v) => { if (v.type === 'inbound-rtp' && v.kind === 'video') r = v; else if (v.type === 'inbound-rtp' && v.kind === 'audio') a = v; });
-    if (a) {  // "sound" in the Stats readout: packets arriving, and whether the Mac is actually making any noise
-      const e = a.totalAudioEnergy ?? 0;
-      // lost = packets that never arrived, late = jitter buffer ran dry (the sound is then stretched or concealed, which
-      // is what static and crackle are). Both climbing while video is busy means the video is crowding out the sound.
-      const lost = a.packetsLost || 0, tot = (a.packetsReceived || 0) + lost;
-      const conc = a.totalSamplesReceived ? Math.round(((a.concealedSamples || 0) / a.totalSamplesReceived) * 100) : 0;
-      status.snd = `sound ${a.packetsReceived} pkts, lost ${tot ? ((lost / tot) * 100).toFixed(1) : 0}%, jitter ${Math.round((a.jitter || 0) * 1000)} ms, concealed ${conc}%` +
-        `${snd.paused ? ' (blocked: tap the page)' : ''}${prevAudioEnergy !== null && e > prevAudioEnergy ? ' ♪' : ' silent'}`;
-      prevAudioEnergy = e;
+    if (a) {  // "sound" in the Stats readout: packets arriving, loss, and whether the Mac is actually making any noise
+      status.snd = soundLine(a, prevAudioEnergy, snd.paused);
+      prevAudioEnergy = a.totalAudioEnergy ?? 0;
     }
     if (!r) return;
     if (prev) {
@@ -195,7 +190,7 @@ function hudText(t) { $('#hudText').textContent = t; }
 function renderHud() {
   if (!status.fps && status.fps !== 0) return;
   hudText(`${route === 'p2p' ? 'direct' : route === 'relay' ? 'relay' : '…'}  ${status.rtt ?? '–'} ms  ${status.res}\n` +
-    `${status.fps} fps  ${status.kbps} kbps  loss ${status.lossPct.toFixed(1)}%  target ${(status.bitrate / 1e6).toFixed(1)} Mbps` + (status.snd ? `\n${status.snd}` : ''));
+    `${status.fps} fps  ${status.kbps} kbps  loss ${status.lossPct.toFixed(1)}%  target ${(status.bitrate / 1e6).toFixed(1)} Mbps` + (status.snd ? `\n${status.snd}` : '') + (status.key ? `\nlast key ${status.key}` : ''));
 }
 
 // ---------- input ----------
@@ -204,13 +199,9 @@ function send(o, unreliable = false) {
   if (ch?.readyState === 'open') ch.send(JSON.stringify(o));
 }
 // Where the video is actually drawn inside the letterboxed element.
-function content() {
-  const el = stage.getBoundingClientRect(), vw = video.videoWidth || 16, vh = video.videoHeight || 9;
-  const s = Math.min(el.width / vw, el.height / vh), w = vw * s, h = vh * s;
-  return { x: el.left + (el.width - w) / 2, y: el.top + (el.height - h) / 2, w, h };
-}
-const clamp01 = (v) => Math.min(1, Math.max(0, v));
-const norm = (cx, cy) => { const c = content(); return { x: clamp01((cx - c.x) / c.w), y: clamp01((cy - c.y) / c.h) }; };
+const { clamp01, fitRect, normPoint, nextInCycle, pickStored, label, soundLine, clipNotice, modifierChanges, isModifier } = window.MacrdLib;
+const content = () => fitRect(stage.getBoundingClientRect(), video.videoWidth || 16, video.videoHeight || 9);
+const norm = (cx, cy) => normPoint(content(), cx, cy);
 
 let pos = { x: 0.5, y: 0.5 };
 let moveQueued = false;
@@ -308,27 +299,89 @@ const kbd = $('#kbd');
 const keyName = { Backspace: 'Backspace', Enter: 'Enter', Tab: 'Tab', Escape: 'Escape', ArrowLeft: 'ArrowLeft', ArrowRight: 'ArrowRight', ArrowUp: 'ArrowUp',
   ArrowDown: 'ArrowDown', Delete: 'Delete', Home: 'Home', End: 'End', PageUp: 'PageUp', PageDown: 'PageDown' };
 const stickyDown = new Set();
+const macMods = new Set();  // modifier keys the Mac currently believes are held
+const synthMods = new Set();  // the ones this page pressed on its own because an event said so (no key-down of their own was seen)
+function sendKey(c, d) { if (isModifier(c)) { if (d) macMods.add(c); else { macMods.delete(c); synthMods.delete(c); } } send({ t: 'k', c, d }); }
+const syncMods = (e) => { for (const [c, d] of modifierChanges(e, macMods, stickyDown)) { sendKey(c, d); if (d) synthMods.add(c); } };
+// iPadOS may never send the matching key-up for a modifier, so a modifier we pressed ourselves is released as soon as the
+// key it was for is done. (If the user is still holding it, the next key press simply presses it again.)
+const releaseSynth = () => { for (const c of [...synthMods]) sendKey(c, 0); };
 function releaseSticky() {
-  for (const c of stickyDown) send({ t: 'k', c, d: 0 });
+  for (const c of stickyDown) sendKey(c, 0);
   stickyDown.clear();
   document.querySelectorAll('[data-mod].on').forEach((b) => b.classList.remove('on'));
 }
 document.querySelectorAll('[data-mod]').forEach((b) => (b.onclick = () => {
   const c = b.dataset.mod, on = !stickyDown.has(c);
   on ? stickyDown.add(c) : stickyDown.delete(c);
-  b.classList.toggle('on', on); send({ t: 'k', c, d: on ? 1 : 0 });
+  b.classList.toggle('on', on); sendKey(c, on ? 1 : 0);
 }));
-document.querySelectorAll('[data-key]').forEach((b) => (b.onclick = () => { send({ t: 'k', c: b.dataset.key, d: 1 }); send({ t: 'k', c: b.dataset.key, d: 0 }); releaseSticky(); }));
+document.querySelectorAll('[data-key]').forEach((b) => (b.onclick = () => { sendKey(b.dataset.key, 1); sendKey(b.dataset.key, 0); releaseSticky(); }));
 
 function keyEvent(e, d) {
   const c = e.code || keyName[e.key];
   if (!c || !/^[A-Za-z0-9]+$/.test(c)) return;
   e.preventDefault();
-  send({ t: 'k', c, d });
+  if (!isModifier(c)) syncMods(e);  // the event knows which modifiers are down even if their own key events never arrived
+  sendKey(c, d);
   if (d === 0 && !c.match(/^(Shift|Control|Alt|Meta)/)) releaseSticky();
 }
-document.addEventListener('keydown', (e) => { if (!$('#login').classList.contains('show') && e.target.tagName !== 'INPUT') keyEvent(e, 1); });
-document.addEventListener('keyup', (e) => { if (!$('#login').classList.contains('show') && e.target.tagName !== 'INPUT') keyEvent(e, 0); });
+// ---------- clipboard: iPad <-> Mac text, by the Copy and Paste buttons ----------
+// Keyboard shortcuts (Cmd+C, Cmd+X, Cmd+V) are NOT intercepted: they go to the Mac like any other key, so they copy from and
+// paste into the Mac's own clipboard.
+// Paste button: the iPad clipboard text is put on the Mac clipboard first, then Cmd+V is pressed on the Mac.
+// Copy button: Cmd+C is pressed on the Mac, then the Mac's clipboard text is sent back and written to the iPad clipboard. The
+// write is started inside the tap with a promise for the text (the form Safari allows), because the text arrives a moment later.
+const pendingCopies = new Map();
+let copySeq = 0;
+function pasteToMac(text) {
+  if (text) send({ t: 'clip', s: text });
+  const had = macMods.has('MetaLeft') || macMods.has('MetaRight');
+  if (!had) sendKey('MetaLeft', 1);  // Cmd is pressed here if the keyboard events did not already do it
+  sendKey('KeyV', 1); sendKey('KeyV', 0);
+  if (!had) sendKey('MetaLeft', 0);
+  releaseSynth();
+}
+function copyFromMac() {  // must run inside a user gesture
+  const id = ++copySeq;
+  const answer = new Promise((resolve, reject) => {
+    pendingCopies.set(id, { resolve, reject });
+    setTimeout(() => { if (pendingCopies.delete(id)) reject(new Error('timeout')); }, 3000);
+  });
+  send({ t: 'copy', id });
+  const blob = answer.then((s) => { if (!s) throw new Error('empty'); return new Blob([s], { type: 'text/plain' }); });
+  blob.then(() => notice(clipNotice('copied'), true), (e) => notice(clipNotice(e.message === 'timeout' ? 'timeout' : e.message === 'too-large' ? 'too-large' : 'empty')));
+  try { navigator.clipboard.write([new ClipboardItem({ 'text/plain': blob })]).catch(() => {}); } catch { /* clipboard writing not available */ }
+}
+function clipFromServer(m) {
+  const p = pendingCopies.get(m.id);
+  if (!p) { if (m.error) notice(clipNotice(m.error)); return; }
+  pendingCopies.delete(m.id);
+  m.error ? p.reject(new Error(m.error)) : p.resolve(m.s);
+}
+$('#bCopy').onclick = () => {
+  copyFromMac();
+  const had = macMods.has('MetaLeft') || macMods.has('MetaRight');
+  if (!had) sendKey('MetaLeft', 1);
+  sendKey('KeyC', 1); sendKey('KeyC', 0);
+  if (!had) sendKey('MetaLeft', 0);
+};
+$('#bPaste').onclick = async () => {
+  let t = ''; try { t = await navigator.clipboard.readText(); } catch { return notice(clipNotice('blocked')); }
+  pasteToMac(t);
+};
+
+const typing = (e) => !$('#login').classList.contains('show') && e.target.tagName !== 'INPUT';
+document.addEventListener('keydown', (e) => {
+  if (!typing(e)) return;
+  status.key = `${e.metaKey ? '⌘' : ''}${e.ctrlKey ? '⌃' : ''}${e.altKey ? '⌥' : ''}${e.shiftKey ? '⇧' : ''}${e.code || e.key}`;  // shown in Stats: what the keyboard really sent
+  keyEvent(e, 1);
+});
+document.addEventListener('keyup', (e) => {
+  if (!typing(e)) return;
+  keyEvent(e, 0);
+  if (!isModifier(e.code || '')) releaseSynth();
+});
 // Software keyboard / IME / paste: arrives as text, typed on the Mac layout-independently.
 kbd.addEventListener('beforeinput', (e) => {
   if (e.inputType.startsWith('insert') && e.data) { e.preventDefault(); send({ t: 'c', s: e.data }); releaseSticky(); }
@@ -345,15 +398,15 @@ stage.addEventListener('pointermove', (e) => { if (e.clientY < 70) showBar(); })
 bar.addEventListener('pointerdown', (e) => { e.stopPropagation(); showBar(); });
 // Quality: Low (bad wifi) / Auto / Sharp / Max (good connection, easier to read). Remembered on this device.
 const QUALITIES = ['low', 'auto', 'sharp', 'max'];
-let quality = QUALITIES.includes(localStorage.getItem('macrd-quality')) ? localStorage.getItem('macrd-quality') : 'auto';
-const sendQuality = () => { $('#bQ').textContent = 'Quality: ' + quality[0].toUpperCase() + quality.slice(1); if (ctl?.readyState === 'open') ctl.send(JSON.stringify({ t: 'q', v: quality })); };
-$('#bQ').onclick = () => { quality = QUALITIES[(QUALITIES.indexOf(quality) + 1) % QUALITIES.length]; localStorage.setItem('macrd-quality', quality); sendQuality(); };
+let quality = pickStored(localStorage.getItem('macrd-quality'), QUALITIES, 'auto');
+const sendQuality = () => { $('#bQ').textContent = label('Quality', quality); if (ctl?.readyState === 'open') ctl.send(JSON.stringify({ t: 'q', v: quality })); };
+$('#bQ').onclick = () => { quality = nextInCycle(QUALITIES, quality); localStorage.setItem('macrd-quality', quality); sendQuality(); };
 sendQuality();
 // Text size: makes the Mac itself draw bigger text while you are connected. The Mac goes back to normal when you disconnect.
 const SCREENS = ['normal', 'large', 'larger', 'largest'];
-let screenSize = SCREENS.includes(localStorage.getItem('macrd-screen')) ? localStorage.getItem('macrd-screen') : 'normal';
-const sendScreen = () => { $('#bScr').textContent = 'Text: ' + screenSize[0].toUpperCase() + screenSize.slice(1); if (ctl?.readyState === 'open') ctl.send(JSON.stringify({ t: 'screen', v: screenSize })); };
-$('#bScr').onclick = () => { screenSize = SCREENS[(SCREENS.indexOf(screenSize) + 1) % SCREENS.length]; localStorage.setItem('macrd-screen', screenSize); sendScreen(); };
+let screenSize = pickStored(localStorage.getItem('macrd-screen'), SCREENS, 'normal');
+const sendScreen = () => { $('#bScr').textContent = label('Text', screenSize); if (ctl?.readyState === 'open') ctl.send(JSON.stringify({ t: 'screen', v: screenSize })); };
+$('#bScr').onclick = () => { screenSize = nextInCycle(SCREENS, screenSize); localStorage.setItem('macrd-screen', screenSize); sendScreen(); };
 sendScreen();
 // Sound (Mac -> iPad) and Mic (iPad -> Mac, e.g. for meetings). iOS only lets a page play sound after a tap, so the
 // first touch anywhere unmutes it.
@@ -364,7 +417,11 @@ showSound();
 // iOS counts only a finished tap (touchend / click), not pointerdown, as the gesture that unlocks sound.
 for (const ev of ['touchend', 'click', 'pointerup', 'keydown']) addEventListener(ev, () => { showSound(); if (snd.paused) snd.play().catch(() => {}); }, { capture: true, passive: true });
 $('#bSnd').onclick = () => { soundOn = !soundOn; localStorage.setItem('macrd-sound', soundOn ? '1' : '0'); showSound(); snd.play().catch(() => {}); };
-function notice(t) { const el = $('#perm'); el.textContent = t; el.style.display = 'block'; setTimeout(() => (el.style.display = 'none'), 7000); }
+let noticeTimer;
+function notice(t, good = false) {  // red for problems, green for a confirmation
+  const el = $('#perm'); el.textContent = t; el.style.background = good ? '#248a3d' : '#ff453a'; el.style.display = 'block';
+  clearTimeout(noticeTimer); noticeTimer = setTimeout(() => (el.style.display = 'none'), good ? 2000 : 7000);
+}
 async function micOff() {
   micTrack?.stop(); micTrack = null;
   try { await audioSender?.replaceTrack(null); } catch {}
