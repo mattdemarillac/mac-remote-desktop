@@ -159,8 +159,9 @@ locally now that the tunnel no longer publishes it. Keep it as an emergency loca
 - **Who can log in is who can drive the Mac.** The server checks only that the Guacamole token is valid, not that the account has any connection
   assigned. Every Guacamole account can control this Mac through `/fast/`, so only create accounts you would trust with it.
 - Guacamole binds to `127.0.0.1` only and the tunnel publishes just `/fast/*` and the login call. Never publish port 8080 directly.
-- `TOTP_ENABLED` (default true in the template) adds a second factor to that login. With it off, a password is the only protection for control
-  of the Mac, so use a long unique one. `BAN_*` locks out an IP after 5 failures for 30 minutes.
+- Anyone who gets past Guacamole gets your Mac. Use long unique passwords and MFA.
+- `TOTP_ENABLED` (default true in the template) turns on that second factor. With it off, a password is the only protection for control of
+  the Mac. `BAN_*` locks out an IP after 5 failures for 30 minutes.
 - `REMOTE_IP_VALVE_ENABLED` + `PROXY_IP_HEADER=CF-Connecting-IP` makes the lockout and logs use the visitor's real IP (the accel server forwards that
   header on the login call). Without it every visitor looks like the proxy, so one attacker's failures lock everybody out.
   Only trust that header because the ports are loopback-only.
