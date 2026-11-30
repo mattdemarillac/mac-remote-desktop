@@ -10,12 +10,13 @@ import { spawn, execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import nodeDataChannel from 'node-datachannel';
-import { Abr } from './abr.mjs';
+import { opusPayload, isLate } from './rtp.mjs';
+import { Abr, abrFor, PRESET_PEAK_BITRATE, QUALITIES } from './abr.mjs';
 import { sanitize } from './input.mjs';
 import { toNodeHandler } from 'better-auth/node';
 import { createAuth, sessionFromHeaders, listUsers, BASE_PATH } from './auth.mjs';
 
-const { PeerConnection, Video, RtpPacketizationConfig, H264RtpPacketizer, RtcpSrReporter, RtcpNackResponder, PacingHandler } = nodeDataChannel;
+const { PeerConnection, Video, Audio, RtpPacketizer, RtpPacketizationConfig, H264RtpPacketizer, RtcpSrReporter, RtcpNackResponder, PacingHandler } = nodeDataChannel;
 const here = path.dirname(fileURLToPath(import.meta.url));
 const env = (k, d) => process.env[k] ?? d;
 
@@ -27,6 +28,8 @@ const cfg = {
   hostBin: env('HOST_BIN', path.join(here, '../bin/macrd-host')),
   display: env('DISPLAY_ID', ''),
   fps: +env('FPS', 60),
+  audio: env('AUDIO', '1') !== '0',                 // the Mac's sound to the iPad
+  micDevice: env('MIC_DEVICE', 'BlackHole'),        // virtual audio device the iPad microphone is played into
   maxWidth: +env('MAX_WIDTH', 1920),
   maxBitrate: +env('MAX_BITRATE', 8_000_000),
   startBitrate: +env('START_BITRATE', 3_000_000),
@@ -84,11 +87,15 @@ class FrameReader {  // parses [u32 len][u8 flags][u64 us][annexb]
       if (this.buf.length < 4 + len) return;
       const key = (this.buf[4] & 1) === 1;
       const us = Number(this.buf.readBigUInt64BE(5));
-      this.onFrame(this.buf.subarray(13, 4 + len), key, us);
+      this.onFrame(this.buf.subarray(13, 4 + len), key, us, (this.buf[4] & 2) === 2);
       this.buf = this.buf.subarray(4 + len);
     }
   }
 }
+
+// Bitrate for the one high-quality keyframe sent when the picture goes still (text turns crisp). Off on low and auto.
+const REFINE = { low: 0, auto: 0, sharp: 20_000_000, max: 40_000_000 };
+const SCREEN_WIDTHS = { normal: 0, large: 1600, larger: 1440, largest: 1280 };  // points the Mac screen looks like
 
 // ---------- one viewer at a time; a new one replaces the old ----------
 let active = null;
@@ -96,7 +103,10 @@ let active = null;
 class Session {
   constructor(ws) {
     this.ws = ws;
-    this.abr = new Abr({ start: cfg.startBitrate, max: cfg.maxBitrate, maxWidth: cfg.maxWidth });
+    this.baseAbr = { start: cfg.startBitrate, max: cfg.maxBitrate, maxWidth: cfg.maxWidth };
+    this.abr = new Abr(this.baseAbr);
+    this.quality = 'auto';
+    this.screen = 'normal';
     this.closed = false;
     this.lastKey = 0;
     this.stats = { frames: 0, bytes: 0 };
@@ -107,7 +117,7 @@ class Session {
 
   async start() {
     const [browserIce, serverIce] = await iceServers();
-    this.send({ type: 'config', iceServers: browserIce, localCursor: cfg.localCursor, fps: cfg.fps });
+    this.send({ type: 'config', iceServers: browserIce, localCursor: cfg.localCursor, fps: cfg.fps, audio: cfg.audio });
     // Negotiate once, explicitly, after the video track and channels exist. With auto-negotiation libdatachannel offers
     // as soon as the first channel is created, racing addTrack: the client can then answer an offer with no video.
     const pc = this.pc = new PeerConnection('macrd', {
@@ -134,13 +144,28 @@ class Session {
     const video = new Video('video', 'SendOnly');
     video.addH264Codec(102, '42e01f');
     const ssrc = 0x4d52440 + (Math.random() * 0xffff | 0);
+    video.addSSRC(ssrc, 'macrd');  // declared in the SDP so the receiver can tell video and audio packets apart
     this.rtp = new RtpPacketizationConfig(ssrc, 'macrd', 102, 90000);
     const track = this.track = pc.addTrack(video);
     const pack = new H264RtpPacketizer('StartSequence', this.rtp, 1200);
     pack.addToChain(new RtcpSrReporter(this.rtp));
     pack.addToChain(new RtcpNackResponder(512));  // retransmit lost packets: cheap recovery within one RTT
-    pack.addToChain(new PacingHandler(cfg.maxBitrate * 1.3, 5));  // smooth keyframe bursts
+    pack.addToChain(new PacingHandler(Math.max(cfg.maxBitrate, PRESET_PEAK_BITRATE) * 1.3, 5));  // smooth keyframe bursts
     track.setMediaHandler(pack);
+
+    // Sound: Mac -> iPad as Opus. The same m-line is send+receive so the iPad microphone can come back on it later
+    // (meetings); nothing is sent that way until the page asks for it.
+    if (cfg.audio) {
+      const au = new Audio('audio', 'SendRecv');
+      au.addOpusCodec(111);
+      au.addSSRC(ssrc + 1, 'macrd');
+      this.artp = new RtpPacketizationConfig(ssrc + 1, 'macrd', 111, 48000);  // same cname as video: the browser lip-syncs them
+      const at = this.atrack = pc.addTrack(au);
+      const ap = new RtpPacketizer(this.artp);
+      ap.addToChain(new RtcpSrReporter(this.artp));
+      at.setMediaHandler(ap);
+      at.onMessage((m) => this.onMicRtp(m));
+    }
     pc.setLocalDescription();
   }
 
@@ -151,8 +176,18 @@ class Session {
     log(`connected via ${path} (${this.route})`);
     this.send({ type: 'route', route: this.route, path });
     this.checkPerms();
+    this.checkAudio();
     this.startHost();
     this.timer = setInterval(() => this.tick(), 1000);
+  }
+
+  checkAudio() {  // tell the page whether the iPad microphone has somewhere to go on this Mac
+    execFile(cfg.hostBin, ['devices'], { timeout: 5000 }, (err, out) => {
+      try {
+        const names = JSON.parse(out).outputs;
+        this.send({ type: 'audio', mic: names.some((n) => n.toLowerCase().includes(cfg.micDevice.toLowerCase())), device: cfg.micDevice });
+      } catch {}
+    });
   }
 
   checkPerms() {  // macOS drops injected input silently without Accessibility, so surface it in the UI
@@ -162,10 +197,11 @@ class Session {
   }
 
   startHost() {
-    const a = ['capture', '--fps', cfg.fps, '--bitrate', this.abr.bitrate, '--max-width', this.abr.width, '--cursor', cfg.localCursor ? 0 : 1];
+    this.audioTs = undefined;  // a new capture starts a new audio timeline
+    const a = ['capture', '--fps', cfg.fps, '--bitrate', this.abr.bitrate, '--max-width', this.abr.width, '--cursor', cfg.localCursor ? 0 : 1, '--screen-width', SCREEN_WIDTHS[this.screen], '--refine', REFINE[this.quality], '--audio', cfg.audio ? 1 : 0];
     if (cfg.display) a.push('--display', cfg.display);
     this.cap = spawn(cfg.hostBin, a.map(String), { stdio: ['pipe', 'pipe', 'inherit'] });
-    const reader = new FrameReader((au, key, us) => this.onFrame(au, key, us));
+    const reader = new FrameReader((au, key, us, audio) => (audio ? this.onAudio(au, us) : this.onFrame(au, key, us)));
     this.cap.stdout.on('data', (d) => reader.push(d));
     this.cap.stdin.on('error', () => {});
     this.cap.on('exit', (c) => { log('capture exited', c); if (!this.closed) setTimeout(() => !this.closed && this.startHost(), 1500); });
@@ -174,6 +210,24 @@ class Session {
       this.inp = spawn(cfg.hostBin, ['input', ...(cfg.display ? ['--display', cfg.display] : [])], { stdio: ['pipe', 'ignore', 'inherit'] });
       this.inp.stdin.on('error', () => {});
     }
+  }
+
+  // Bigger text: the Mac's screen is switched to a smaller "looks like" size by the capture helper. macOS undoes it
+  // when that helper exits (session ends, server stops or crashes), so the Mac can never be left in the odd size.
+  setScreen(v) {
+    if (!(v in SCREEN_WIDTHS) || v === this.screen) return;
+    this.screen = v;
+    log('screen size', v);
+    if (this.cap) this.cap.kill();  // the exit handler starts a new capture with the new size
+  }
+
+  setQuality(q) {  // low | auto | sharp | max, chosen in the page
+    if (!QUALITIES.includes(q) || q === this.quality) return;
+    this.quality = q;
+    this.abr = abrFor(q, this.baseAbr);
+    this.lastBitrate = this.abr.bitrate; this.lastWidth = this.abr.width;
+    this.host(`bitrate ${this.abr.bitrate}`); this.host(`width ${this.abr.width}`); this.host(`refine ${REFINE[q]}`); this.keyframe();
+    log('quality', q, `${this.abr.width}px @ ${this.abr.bitrate / 1e6} Mbps start`);
   }
 
   host(cmd) { this.cap?.stdin.writable && this.cap.stdin.write(cmd + '\n'); }
@@ -186,6 +240,40 @@ class Session {
     this.rtp.timestamp = Math.floor((us * 9) / 100) >>> 0;  // 90 kHz clock from capture time
     this.track.sendMessageBinary(au);
     this.stats.frames++; this.stats.bytes += au.length;
+  }
+
+  onAudio(opus, us) {
+    if (this.closed || !this.atrack?.isOpen()) return;
+    // Opus packets are 20 ms (960 samples at 48 kHz) each. Stamp them in exact 960 steps: the capture delivers audio in
+    // bursts, so stamping with the send time made packets look out of order and the player turned the sound into static.
+    if (this.audioTs === undefined || us - this.audioUs > 200_000) this.audioTs = Math.floor((us * 48) / 1000) >>> 0;  // (re)anchor at start and after a gap
+    this.audioUs = us;
+    this.artp.timestamp = this.audioTs;
+    this.audioTs = (this.audioTs + 960) >>> 0;
+    this.atrack.sendMessageBinary(opus);
+  }
+
+  // iPad microphone -> a virtual audio device on the Mac (BlackHole), which a meeting app picks as its microphone.
+  micStart() {
+    if (this.mic && this.mic.exitCode === null) return;
+    const p = this.mic = spawn(cfg.hostBin, ['audio-out', '--device', cfg.micDevice], { stdio: ['pipe', 'ignore', 'inherit'] });
+    p.stdin.on('error', () => {});
+    this.lastMicSeq = -1;
+    p.on('exit', (code) => {
+      if (this.mic === p) this.mic = null;
+      if (code === 3) { log(`mic: no audio device named like "${cfg.micDevice}"`); this.send({ type: 'audio', mic: false, device: cfg.micDevice }); }
+    });
+  }
+  micStop() { try { this.mic?.stdin.end(); this.mic?.kill(); } catch {} this.mic = null; }
+  onMicRtp(m) {
+    const p = this.mic;
+    if (!p || p.exitCode !== null || !p.stdin.writable) return;
+    const opus = opusPayload(m);
+    if (!opus) return;
+    const seq = m.readUInt16BE(2);
+    if (isLate(seq, this.lastMicSeq)) return;  // late or duplicate packet
+    this.lastMicSeq = seq;
+    p.stdin.write(Buffer.concat([Buffer.from([opus.length >> 8, opus.length & 0xff]), opus]));
   }
 
   onInput(m) {
@@ -204,6 +292,9 @@ class Session {
       if (r.keyframe) this.keyframe();
       this.send({ type: 'status', bitrate: r.bitrate, width: r.width, rtt: sample.rttMs, route: this.route, congested: r.congested });
     } else if (o?.t === 'key') this.keyframe();
+    else if (o?.t === 'q') this.setQuality(o.v);
+    else if (o?.t === 'screen') this.setScreen(o.v);
+    else if (o?.t === 'mic') { if (o.v) this.micStart(); else this.micStop(); }
     else if (o?.t === 'fps') this.host(`fps ${Math.max(5, Math.min(cfg.fps, +o.v || cfg.fps))}`);
     else this.onInput(s);  // clicks/keys/scroll/text travel here (reliable, ordered)
   }
@@ -221,6 +312,7 @@ class Session {
     if (this.closed) return;
     this.closed = true;
     clearInterval(this.timer);
+    this.micStop();
     for (const p of [this.cap, this.inp]) { try { p?.stdin.end(); p?.kill(); } catch {} }
     try { this.pc?.close(); } catch {}
     try { this.ws.close(); } catch {}

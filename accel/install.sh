@@ -164,4 +164,7 @@ else
 fi
 echo
 echo "Open $PUBLIC_URL/fast/ on the iPad and sign in. Then tap Security to add a passkey and an authenticator app."
+if ! "$ROOT/bin/macrd-host" devices 2>/dev/null | grep -qi blackhole; then
+  echo "Optional: to talk from the iPad in meetings, install a virtual microphone on the Mac: brew install blackhole-2ch"
+fi
 echo "Log: $LOG"

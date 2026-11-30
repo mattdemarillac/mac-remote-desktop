@@ -61,10 +61,23 @@ Nobody can sign up from the web page. Only this command creates accounts.
 **5. Connect and secure it**
 
 On the iPad open `https://remote.example.com/fast/` and sign in. Use Share > Add to Home Screen for full screen.
-Then tap **Security** (top bar) and add:
+Tap **Quality** in the top bar to pick Low (bad wifi), Auto, Sharp or Max (good connection, easiest to read). Tap **Text** (Normal, Large, Larger, Largest) to make the Mac draw bigger text while you are connected. The Mac's screen goes back to normal when you disconnect, even if the server crashes. Both are remembered per device.
+Then tap **Security** and add:
 
 - a **passkey** (Face ID or Touch ID, then you can sign in without a password), and
 - an **authenticator app** (asks for a code after your password; save the backup codes).
+
+## Sound and meetings
+
+**Hear the Mac:** works with no setup. The Mac's sound plays on the iPad. Tap **Sound** to mute it. The first touch after loading the page unlocks audio (an iOS rule).
+
+**Talk from the iPad (meetings):** this needs a virtual microphone on the Mac. One time only:
+
+```sh
+brew install blackhole-2ch      # asks for your Mac password
+```
+
+Then in Zoom, Meet or Teams on the Mac, choose **BlackHole 2ch** as the microphone. On the iPad tap **Mic** and allow the microphone. Your voice goes iPad > Mac > meeting. Tap Mic again to stop. The camera is not sent.
 
 ## Managing accounts
 
@@ -89,6 +102,8 @@ Set these before running the installer, for example `FPS=30 ./accel/install.sh`.
 | `MAX_WIDTH` | 1920 | Largest video width |
 | `FPS` | 60 | Frames per second |
 | `START_BITRATE`, `MAX_BITRATE` | 3 and 8 Mbps | Video bitrate range (it adapts to the network) |
+| `AUDIO` | 1 | Set to 0 to turn the Mac's sound off |
+| `MIC_DEVICE` | BlackHole | Name of the virtual microphone the iPad's voice goes to |
 | `CF_TURN_KEY_ID`, `CF_TURN_API_TOKEN` | none | Cloudflare TURN. Needed only if a network blocks direct UDP |
 
 ## Problems
@@ -113,7 +128,7 @@ Set these before running the installer, for example `FPS=30 ./accel/install.sh`.
 ## Notes
 
 - Everything runs only while you are logged in, and the Mac must stay awake.
-- One viewer at a time. No audio or clipboard sync yet.
+- One viewer at a time. No clipboard sync or camera yet.
 - Remove the login agent with `./accel/install.sh --uninstall`. Run the tests with `cd accel/server && npm test`.
 
 ## License

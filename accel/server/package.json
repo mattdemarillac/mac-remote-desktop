@@ -5,7 +5,7 @@
   "main": "server.mjs",
   "scripts": {
     "start": "node server.mjs",
-    "test": "node --test abr.test.mjs && node selftest.mjs",
+    "test": "node --test abr.test.mjs rtp.test.mjs && node selftest.mjs",
     "users": "node users.mjs",
     "build": "../build-host.sh"
   },

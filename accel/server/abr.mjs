@@ -67,3 +67,20 @@ export class Abr {
     return { bitrate: this.bitrate, width: this.width, keyframe, congested };
   }
 }
+
+// Quality presets. "low" is for flaky wifi (small, steady, fast to recover). "auto" keeps the configured limits (cheapest on data). "sharp" and "max" trade bandwidth for
+// readable text: a higher resolution ceiling and a higher bitrate range. They still adapt down when the link struggles.
+export const PRESETS = {
+  low: { min: 250_000, start: 800_000, max: 2_500_000, maxWidth: 1280,
+    ladder: [[0, 640], [600_000, 960], [1_400_000, 1280]] },
+  sharp: { min: 2_500_000, start: 8_000_000, max: 16_000_000, maxWidth: 2560,
+    ladder: [[0, 960], [1_500_000, 1280], [3_000_000, 1600], [6_000_000, 1920], [9_000_000, 2560]] },
+  max: { min: 4_000_000, start: 14_000_000, max: 30_000_000, maxWidth: 2560,
+    ladder: [[0, 1280], [3_000_000, 1600], [6_000_000, 1920], [10_000_000, 2560]] },
+};
+export const PRESET_PEAK_BITRATE = Math.max(...Object.values(PRESETS).map((p) => p.max));
+export const QUALITIES = ['low', 'auto', 'sharp', 'max'];
+
+export function abrFor(quality, base) {
+  return new Abr(PRESETS[quality] || base);
+}

@@ -4,7 +4,14 @@
 //       ScreenCaptureKit -> VideoToolbox hardware H.264 (low-latency rate control, no B-frames).
 //       Frames are only produced when the screen changes, so an idle desktop costs ~0 bandwidth.
 //       stdout: [u32 BE len][u8 flags(bit0=key)][u64 BE capture-time us][Annex-B access unit]
-//       stdin (one command per line): bitrate <bps> | width <px> | fps <n> | keyframe
+//       stdin (one command per line): bitrate <bps> | width <px> | fps <n> | keyframe | refine <bps, 0=off>
+//       --screen-width N   make the Mac's screen "look like" N points wide (bigger text) for as long as this process lives.
+//                          Applied "for app only": macOS puts the old size back when the process exits, even if it is killed.
+//       --audio 1          also capture the Mac's system sound, Opus-encoded (frame flag bit1 = audio).
+//   macrd-host audio-out [--device NAME] [--dump FILE]
+//       stdin: [u16 BE len][Opus packet] ... decoded and played to the output device whose name contains NAME
+//       (default "BlackHole", a virtual device meeting apps can pick as their microphone). Exits 3 if no such device.
+//   macrd-host devices     JSON list of audio output devices
 //   macrd-host input [--display ID]
 //       Reads JSON lines on stdin and injects mouse/keyboard/scroll/text through CGEvent.
 //       Needs Accessibility permission for the launching process.
@@ -15,6 +22,9 @@ import VideoToolbox
 import CoreMedia
 import CoreGraphics
 import ApplicationServices
+import AudioToolbox
+import AVFoundation
+import CoreAudio
 
 func log(_ s: String) { FileHandle.standardError.write((s + "\n").data(using: .utf8)!) }
 func nowUs() -> UInt64 { DispatchTime.now().uptimeNanoseconds / 1000 }
@@ -37,8 +47,45 @@ final class Encoder {
     private let q = DispatchQueue(label: "macrd.encode")
     private let outLock = NSLock()
     private var sentSinceKey = 0
+    // Refine when still: once the picture stops changing, re-encode the last frame as one high-quality keyframe, so
+    // text goes crisp instead of staying at the softness the rate limit forced while things were moving.
+    var refineBitrate = 0
+    private var lastFrame: CVPixelBuffer?
+    private var refining = false
 
     init(bitrate: Int, fps: Int) { self.bitrate = bitrate; self.fps = fps }
+
+    func setRefine(_ bps: Int) { q.async { self.refineBitrate = bps; if bps == 0 { } } }
+
+    // The capture keeps delivering frames even when nothing changes, so "still" means a run of near-empty frames.
+    private var quietRun = 0
+    private var refinedSinceChange = false
+    private var lastRefineAt: UInt64 = 0
+    private func noteFrame(size: Int) {
+        if size > 1500 { quietRun = 0; refinedSinceChange = false; return }
+        quietRun += 1
+        // At most one refine every 2 s, so a blinking cursor or clock cannot turn this into a stream of big keyframes.
+        if quietRun >= 8 && !refinedSinceChange && refineBitrate > 0 && nowUs() - lastRefineAt > 2_000_000 { refinedSinceChange = true; lastRefineAt = nowUs(); refine() }
+    }
+
+    private func refine() {
+        guard let s = session, let pb = lastFrame, refineBitrate > 0, !refining else { return }
+        refining = true
+        let boost = max(refineBitrate, bitrate)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: boost as CFNumber)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_DataRateLimits, value: [Double(boost) * 2.0 / 8.0, 1.0] as CFArray)
+        let at = nowUs()
+        VTCompressionSessionEncodeFrame(s, imageBuffer: pb, presentationTimeStamp: CMTime(value: Int64(at), timescale: 1_000_000),
+                                        duration: .invalid, frameProperties: [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary,
+                                        infoFlagsOut: nil) { status, _, sb in
+            if status == noErr, let sb, let (au, key) = Encoder.annexB(sb) {
+                if self.debugRefine { log("refine keyframe \(au.count / 1024) KiB") }
+                self.emit(au, key: key, at: at)
+            }
+            self.q.async { self.refining = false; if let s2 = self.session { self.applyRate(s2) } }
+        }
+    }
+    var debugRefine = false
 
     func requestKeyframe() { q.async { self.forceKey = true } }
     func setBitrate(_ b: Int) {
@@ -86,6 +133,7 @@ final class Encoder {
                 guard self.makeSession(width: pw, height: ph) else { return }
             }
             guard let s = self.session else { return }
+            self.lastFrame = pb
             var props: CFDictionary?
             if self.forceKey {
                 props = [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary
@@ -96,15 +144,17 @@ final class Encoder {
                                             frameProperties: props, infoFlagsOut: nil) { status, _, sb in
                 guard status == noErr, let sb, let (au, key) = Encoder.annexB(sb) else { return }
                 self.emit(au, key: key, at: capturedAt)
+                let n = au.count
+                self.q.async { if !self.refining { self.noteFrame(size: n) } }
             }
         }
     }
 
-    private func emit(_ au: Data, key: Bool, at: UInt64) {
+    func emit(_ au: Data, key: Bool, at: UInt64, audio: Bool = false) {
         var out = Data(capacity: au.count + 13)
         var len = UInt32(au.count + 9).bigEndian
         out.append(Data(bytes: &len, count: 4))
-        out.append(key ? 1 : 0)
+        out.append((key ? 1 : 0) | (audio ? 2 : 0))
         var t = at.bigEndian
         out.append(Data(bytes: &t, count: 8))
         out.append(au)
@@ -144,12 +194,161 @@ final class Encoder {
     }
 }
 
+
+// MARK: - audio (Opus through the system AudioConverter, no extra libraries)
+
+var debugDec = CommandLine.arguments.contains("--debug-dec")
+final class OpusCodec {
+    static var pcm = AudioStreamBasicDescription(mSampleRate: 48000, mFormatID: kAudioFormatLinearPCM,
+        mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked, mBytesPerPacket: 8, mFramesPerPacket: 1,
+        mBytesPerFrame: 8, mChannelsPerFrame: 2, mBitsPerChannel: 32, mReserved: 0)
+    static var opus = AudioStreamBasicDescription(mSampleRate: 48000, mFormatID: kAudioFormatOpus, mFormatFlags: 0,
+        mBytesPerPacket: 0, mFramesPerPacket: 960, mBytesPerFrame: 0, mChannelsPerFrame: 2, mBitsPerChannel: 0, mReserved: 0)
+    static let frames = 960  // 20 ms at 48 kHz
+    static let noMoreInput: OSStatus = 1
+
+    private var conv: AudioConverterRef?
+    private let pcmIn = UnsafeMutablePointer<Float>.allocate(capacity: OpusCodec.frames * 2)
+    private let pktIn = UnsafeMutablePointer<UInt8>.allocate(capacity: 4000)
+    private let descIn = UnsafeMutablePointer<AudioStreamPacketDescription>.allocate(capacity: 1)
+    private var pktLen = 0
+    private var fed = false
+    private let encoding: Bool
+
+    init?(encode: Bool, bitrate: Int = 64000) {
+        encoding = encode
+        let ok = encode ? AudioConverterNew(&OpusCodec.pcm, &OpusCodec.opus, &conv) : AudioConverterNew(&OpusCodec.opus, &OpusCodec.pcm, &conv)
+        guard ok == noErr, let c = conv else { return nil }
+        if encode { var br = UInt32(bitrate); AudioConverterSetProperty(c, kAudioConverterEncodeBitRate, 4, &br) }
+    }
+
+    private static let feed: AudioConverterComplexInputDataProc = { _, n, data, desc, user in
+        let me = Unmanaged<OpusCodec>.fromOpaque(user!).takeUnretainedValue()
+        if me.fed { n.pointee = 0; return OpusCodec.noMoreInput }  // an error status, not 0 packets: 0 would mean end of stream
+        me.fed = true
+        n.pointee = me.encoding ? UInt32(OpusCodec.frames) : 1
+        data.pointee.mNumberBuffers = 1
+        data.pointee.mBuffers.mNumberChannels = 2
+        if me.encoding {
+            data.pointee.mBuffers.mData = UnsafeMutableRawPointer(me.pcmIn)
+            data.pointee.mBuffers.mDataByteSize = UInt32(OpusCodec.frames * 8)
+        } else {
+            data.pointee.mBuffers.mData = UnsafeMutableRawPointer(me.pktIn)
+            data.pointee.mBuffers.mDataByteSize = UInt32(me.pktLen)
+            me.descIn.pointee = AudioStreamPacketDescription(mStartOffset: 0, mVariableFramesInPacket: 0, mDataByteSize: UInt32(me.pktLen))
+            desc?.pointee = me.descIn
+        }
+        return noErr
+    }
+
+    /// 960 interleaved stereo frames in, one Opus packet out.
+    func encode(_ samples: UnsafePointer<Float>) -> Data? {
+        guard let c = conv else { return nil }
+        pcmIn.update(from: samples, count: OpusCodec.frames * 2)
+        fed = false
+        var out = [UInt8](repeating: 0, count: 1500)
+        var n: UInt32 = 1
+        var desc = AudioStreamPacketDescription()
+        var size = 0
+        let st = out.withUnsafeMutableBytes { raw -> OSStatus in
+            var abl = AudioBufferList(mNumberBuffers: 1, mBuffers: AudioBuffer(mNumberChannels: 2, mDataByteSize: 1500, mData: raw.baseAddress))
+            let r = AudioConverterFillComplexBuffer(c, OpusCodec.feed, Unmanaged.passUnretained(self).toOpaque(), &n, &abl, &desc)
+            size = Int(abl.mBuffers.mDataByteSize)
+            return r
+        }
+        return (st == noErr || st == OpusCodec.noMoreInput) && n > 0 && size > 0 ? Data(out[0..<size]) : nil
+    }
+
+    /// One Opus packet in, 960 interleaved stereo frames out.
+    func decode(_ packet: Data) -> [Float]? {
+        guard let c = conv, packet.count > 0, packet.count <= 4000 else { return nil }
+        packet.copyBytes(to: pktIn, count: packet.count); pktLen = packet.count; fed = false
+        var out = [Float](repeating: 0, count: OpusCodec.frames * 2)
+        var n = UInt32(OpusCodec.frames)
+        let st = out.withUnsafeMutableBytes { raw -> OSStatus in
+            var abl = AudioBufferList(mNumberBuffers: 1, mBuffers: AudioBuffer(mNumberChannels: 2, mDataByteSize: UInt32(OpusCodec.frames * 8), mData: raw.baseAddress))
+            return AudioConverterFillComplexBuffer(c, OpusCodec.feed, Unmanaged.passUnretained(self).toOpaque(), &n, &abl, nil)
+        }
+        if debugDec { log("dec st=\(st) n=\(n) len=\(packet.count)") }
+        return (st == noErr || st == OpusCodec.noMoreInput) && n > 0 ? Array(out[0..<(Int(n) * 2)]) : nil
+    }
+}
+
+func outputDevices() -> [(id: AudioDeviceID, name: String)] {
+    var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+    var size: UInt32 = 0
+    guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size) == noErr else { return [] }
+    var ids = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
+    guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &ids) == noErr else { return [] }
+    var res: [(AudioDeviceID, String)] = []
+    for id in ids {
+        var sa = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreams, mScope: kAudioObjectPropertyScopeOutput, mElement: kAudioObjectPropertyElementMain)
+        var ssz: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(id, &sa, 0, nil, &ssz) == noErr, ssz > 0 else { continue }
+        var na = AudioObjectPropertyAddress(mSelector: kAudioObjectPropertyName, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var name: Unmanaged<CFString>?; var nsz = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(id, &na, 0, nil, &nsz, &name) == noErr, let n = name?.takeRetainedValue() else { continue }
+        res.append((id, n as String))
+    }
+    return res
+}
+
+func runDevices() {
+    let names = outputDevices().map { "\"\($0.name)\"" }.joined(separator: ",")
+    print("{\"outputs\":[\(names)]}")
+}
+
+/// Plays Opus packets from stdin to a chosen output device (the virtual microphone a meeting app listens to).
+func runAudioOut() {
+    guard let dec = OpusCodec(encode: false) else { log("opus decoder unavailable"); exit(2) }
+    let dump = opt("dump", "")
+    let want = opt("device", "BlackHole").lowercased()
+    var engine: AVAudioEngine?, player: AVAudioPlayerNode?
+    let fmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48000, channels: 2, interleaved: false)!
+    if dump.isEmpty {
+        guard let dev = outputDevices().first(where: { $0.name.lowercased().contains(want) }) else {
+            log("no audio output device named like \"\(want)\""); exit(3)
+        }
+        let e = AVAudioEngine(), p = AVAudioPlayerNode()
+        e.attach(p); e.connect(p, to: e.mainMixerNode, format: fmt)
+        do { try e.outputNode.auAudioUnit.setDeviceID(dev.id); try e.start() } catch { log("audio start failed: \(error)"); exit(4) }
+        p.play(); engine = e; player = p
+        log("microphone audio goes to \"\(dev.name)\"")
+    }
+    var pending = 0; let lock = NSLock()
+    let out = dump.isEmpty ? nil : FileHandle(forWritingAtPath: { FileManager.default.createFile(atPath: dump, contents: nil); return dump }())
+    let inp = FileHandle.standardInput
+    func readExactly(_ n: Int) -> Data? {
+        var d = Data()
+        while d.count < n { let c = inp.readData(ofLength: n - d.count); if c.isEmpty { return nil }; d.append(c) }
+        return d
+    }
+    while let h = readExactly(2) {
+        let len = Int(h[0]) << 8 | Int(h[1])
+        guard let pkt = readExactly(len), let pcm = dec.decode(pkt) else { continue }
+        if let out { out.write(pcm.withUnsafeBufferPointer { Data(buffer: $0) }); continue }
+        lock.lock(); let busy = pending >= 8; if !busy { pending += 1 }; lock.unlock()  // more than 160 ms queued: drop, stay live
+        if busy { continue }
+        let nf = pcm.count / 2
+        let b = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(nf))!
+        b.frameLength = AVAudioFrameCount(nf)
+        for i in 0..<nf { b.floatChannelData![0][i] = pcm[i * 2]; b.floatChannelData![1][i] = pcm[i * 2 + 1] }
+        player!.scheduleBuffer(b) { lock.lock(); pending -= 1; lock.unlock() }
+    }
+    _ = engine
+    exit(0)
+}
+
 final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     let enc: Encoder
     var stream: SCStream?
     var cfg = SCStreamConfiguration()
     var aspect = 16.0 / 9.0
     var fps: Int
+    var audioEnc: OpusCodec?
+    private var acc: [Float] = []
+    private let pcmDump = opt("dump-pcm", "").isEmpty ? nil : FileHandle(forWritingAtPath: { FileManager.default.createFile(atPath: opt("dump-pcm", ""), contents: nil); return opt("dump-pcm", "") }())
+    private let audioQueue = DispatchQueue(label: "macrd.audio")
     init(enc: Encoder, fps: Int) { self.enc = enc; self.fps = fps }
 
     static func pick(_ id: UInt32?) async throws -> SCDisplay {
@@ -166,9 +365,11 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
         cfg.showsCursor = cursor
         cfg.queueDepth = 3
+        if audioEnc != nil { cfg.capturesAudio = true; cfg.sampleRate = 48000; cfg.channelCount = 2; cfg.excludesCurrentProcessAudio = true }
         setWidth(maxWidth)
         let s = SCStream(filter: SCContentFilter(display: display, excludingWindows: []), configuration: cfg, delegate: self)
         try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: DispatchQueue(label: "macrd.capture"))
+        if audioEnc != nil { try s.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue) }
         try await s.startCapture()
         stream = s
         log("capturing display \(display.displayID) \(display.width)x\(display.height) pt")
@@ -189,7 +390,37 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         apply()
     }
 
+    private func handleAudio(_ sb: CMSampleBuffer) {
+        guard sb.isValid, let enc = audioEnc, let fd = sb.formatDescription, let asbd = fd.audioStreamBasicDescription else { return }
+        let frames = CMSampleBufferGetNumSamples(sb)
+        if debugDec { log("audio buffer \(frames) frames at \(nowUs() / 1000) ms") }
+        let planar = asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved != 0
+        let ch = Int(asbd.mChannelsPerFrame)
+        try? sb.withAudioBufferList { abl, _ in
+            let bufs = abl
+            for i in 0..<frames {
+                var l: Float = 0, r: Float = 0
+                if planar {
+                    l = bufs[0].mData!.assumingMemoryBound(to: Float.self)[i]
+                    r = bufs.count > 1 ? bufs[1].mData!.assumingMemoryBound(to: Float.self)[i] : l
+                } else {
+                    let p = bufs[0].mData!.assumingMemoryBound(to: Float.self)
+                    l = p[i * ch]; r = ch > 1 ? p[i * ch + 1] : l
+                }
+                acc.append(l); acc.append(r)
+            }
+        }
+        let n = OpusCodec.frames * 2
+        while acc.count >= n {
+            if let d = pcmDump { d.write(acc.withUnsafeBufferPointer { Data(buffer: UnsafeBufferPointer(start: $0.baseAddress, count: n)) }) }
+            let pkt = acc.withUnsafeBufferPointer { enc.encode($0.baseAddress!) }
+            acc.removeFirst(n)
+            if let pkt { self.enc.emit(pkt, key: false, at: nowUs(), audio: true) }
+        }
+    }
+
     func stream(_ s: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
+        if type == .audio { handleAudio(sb); return }
         guard type == .screen, sb.isValid, let pb = CMSampleBufferGetImageBuffer(sb) else { return }
         // ScreenCaptureKit also delivers idle/blank status frames; only .complete carries new pixels.
         guard let arr = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
@@ -200,13 +431,36 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     func stream(_ s: SCStream, didStopWithError error: Error) { log("capture stopped: \(error)"); exit(2) }
 }
 
+// Switch the display to the sharp (HiDPI) mode that looks like `points` wide. Reverts automatically when we exit.
+func applyScreenWidth(_ id: UInt32, points: Int) {
+    guard points > 0, let cur = CGDisplayCopyDisplayMode(id) else { return }
+    if cur.width == points { return }
+    let opts = [kCGDisplayShowDuplicateLowResolutionModes: true] as CFDictionary
+    let all = (CGDisplayCopyAllDisplayModes(id, opts) as? [CGDisplayMode]) ?? []
+    let aspect = Double(cur.width) / Double(cur.height)
+    let pick = all.filter { $0.width == points && $0.pixelWidth > $0.width && abs(Double($0.width) / Double($0.height) - aspect) < 0.02 && $0.refreshRate <= cur.refreshRate + 0.5 }
+        .max { $0.refreshRate < $1.refreshRate }
+    guard let mode = pick else { log("no sharp screen mode that looks like \(points) wide; leaving the screen as it is"); return }
+    var c: CGDisplayConfigRef?
+    guard CGBeginDisplayConfiguration(&c) == .success, let c else { return }
+    CGConfigureDisplayWithDisplayMode(c, id, mode, nil)
+    if CGCompleteDisplayConfiguration(c, .forAppOnly) == .success {
+        log("screen now looks like \(mode.width)x\(mode.height) (was \(cur.width)x\(cur.height)); restored when this process exits")
+        Thread.sleep(forTimeInterval: 0.8)  // let the display settle before capture reads its size
+    } else { log("could not change the screen size") }
+}
+
 func runCapture() {
     let enc = Encoder(bitrate: Int(opt("bitrate", "6000000")) ?? 6_000_000, fps: Int(opt("fps", "60")) ?? 60)
     let cap = Capture(enc: enc, fps: enc.fps)
+    if opt("audio", "0") == "1" { cap.audioEnc = OpusCodec(encode: true) }
+    enc.debugRefine = opt("debug", "0") == "1"
+    enc.setRefine(Int(opt("refine", "0")) ?? 0)
     let maxW = Int(opt("max-width", "1920")) ?? 1920
     var width = maxW
     Task {
         do {
+            applyScreenWidth(UInt32(opt("display", "")) ?? CGMainDisplayID(), points: Int(opt("screen-width", "0")) ?? 0)
             let d = try await Capture.pick(UInt32(opt("display", "")))
             try await cap.start(display: d, maxWidth: maxW, cursor: opt("cursor", "1") == "1")
         } catch { log("capture failed: \(error)"); exit(1) }
@@ -221,6 +475,7 @@ func runCapture() {
             case ("width", let v?): if v != width { width = v; cap.setWidth(v); cap.apply() }
             case ("fps", let v?): cap.setFps(v)
             case ("keyframe", _): enc.requestKeyframe()
+            case ("refine", let v?): enc.setRefine(v)
             default: break
             }
         }
@@ -325,6 +580,8 @@ case "trust":  // pops the macOS "would like to control this computer" prompt fo
     print(AXIsProcessTrustedWithOptions(o) ? "trusted" : "prompted: approve it in System Settings > Privacy & Security > Accessibility")
 case "capture": runCapture()
 case "input": runInput()
+case "audio-out": runAudioOut()
+case "devices": runDevices()
 case "displays":
     var n: UInt32 = 0; var ids = [CGDirectDisplayID](repeating: 0, count: 8)
     CGGetActiveDisplayList(8, &ids, &n)

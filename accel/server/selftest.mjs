@@ -20,7 +20,8 @@ const inputLog = path.join(tmp, 'input.log');
 const PORT = 18090, URL_ = `http://localhost:${PORT}`, PW = 'correct horse battery staple';
 const real = path.join(here, '../bin/macrd-host');
 const wrapper = path.join(tmp, 'host.sh');
-fs.writeFileSync(wrapper, `#!/bin/sh\n[ "$1" = input ] && exec cat >> "${inputLog}"\nexec "${real}" "$@"\n`, { mode: 0o755 });
+const micLog = path.join(tmp, 'mic.bin');
+fs.writeFileSync(wrapper, `#!/bin/sh\n[ "$1" = input ] && exec cat >> "${inputLog}"\n[ "$1" = audio-out ] && exec cat >> "${micLog}"\nexec "${real}" "$@"\n`, { mode: 0o755 });
 
 const env = { ...process.env, DATA_DIR: dataDir, PUBLIC_URL: URL_, PORT: String(PORT), HOST_BIN: wrapper, STUN_URLS: '' };
 const add = spawnSync('node', [path.join(here, 'users.mjs'), 'add', 'tester'], { env, input: PW + '\n', encoding: 'utf8' });
@@ -87,8 +88,11 @@ const pc = new nodeDataChannel.PeerConnection('client', { iceServers: [] });
 let rtpBytes = 0, rtpPackets = 0, ctl, ptr, route, statusMsg;
 pc.onLocalDescription((sdp, type) => w.send(JSON.stringify({ type: 'sdp', sdp, sdpType: type })));
 pc.onLocalCandidate((candidate, mid) => w.send(JSON.stringify({ type: 'ice', candidate, mid })));
-let trackSeen = false, firstRtpAt = 0;
-let trk; pc.onTrack((t) => { trk = t; trackSeen = true; t.onMessage((m) => { if (!rtpPackets) firstRtpAt = Date.now(); rtpBytes += m.length; rtpPackets++; }); });
+let trackSeen = false, firstRtpAt = 0, audioPackets = 0, audioTrack, audioMsg;
+let trk; pc.onTrack((t) => {
+  if (t.type() === 'audio') { audioTrack = t; try { t.setDirection('SendRecv'); } catch {} t.onMessage(() => audioPackets++); return; }
+  trk = t; trackSeen = true; t.onMessage((m) => { if (!rtpPackets) firstRtpAt = Date.now(); rtpBytes += m.length; rtpPackets++; });
+});
 pc.onDataChannel((dc) => { if (dc.getLabel() === 'ctl') { ctl = dc; dc.onMessage(() => {}); } else ptr = dc; });
 w.on('message', (d) => {
   const m = JSON.parse(d);
@@ -96,6 +100,7 @@ w.on('message', (d) => {
   else if (m.type === 'ice') pc.addRemoteCandidate(m.candidate, m.mid);
   else if (m.type === 'route') route = m.route;
   else if (m.type === 'status') statusMsg = m;
+  else if (m.type === 'audio') audioMsg = m;
 });
 const until = async (f, ms = 15000) => { const t = Date.now(); while (!f()) { if (Date.now() - t > ms) throw new Error('waiting: ' + f); await sleep(100); } };
 await until(() => ctl?.isOpen() && ptr?.isOpen());
@@ -109,6 +114,13 @@ ctl.sendMessage(JSON.stringify({ t: 'bogus' }));
 ctl.sendMessage('not json');
 ptr.sendMessage(JSON.stringify({ t: 'm', x: 9, y: -3 }));  // clamped to 1,0
 ctl.sendMessage(JSON.stringify({ t: 'stats', lossPct: 0, freezes: 0 }));
+
+// 4b. sound: the Mac's audio arrives as Opus RTP; asking for the microphone starts the audio-out helper
+ctl.sendMessage(JSON.stringify({ t: 'mic', v: 1 }));
+await until(() => audioPackets > 10 && audioMsg, 15000).catch((e) => { console.error('audio diagnostics:', { audioPackets, audioMsg, hasTrack: !!audioTrack, open: audioTrack?.isOpen?.() }); throw e; });
+assert.equal(typeof audioMsg.mic, 'boolean');
+await until(() => fs.existsSync(micLog), 8000);  // turning the microphone on starts the audio-out helper
+console.log(`ok  sound: ${audioPackets} Opus packets from the Mac; microphone request starts the audio helper`);
 
 // 5. video flows
 await until(() => rtpPackets > 0 && statusMsg && fs.existsSync(inputLog) && fs.readFileSync(inputLog, 'utf8').includes('"t":"m"'), 20000).catch((e) => {

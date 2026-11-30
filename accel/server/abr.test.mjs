@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Abr } from './abr.mjs';
+import { Abr, abrFor, PRESETS } from './abr.mjs';
 
 const clean = { lossPct: 0, rttMs: 30, freezes: 0 };
 
@@ -54,4 +54,14 @@ test('drops resolution immediately but raises it only after it has held', () => 
 test('width is capped by maxWidth', () => {
   const a = new Abr({ start: 8_000_000, maxWidth: 1280 });
   assert.equal(a.width, 1280);
+});
+
+test('quality presets: low stays small, sharp and max go higher and still back off on loss', () => {
+  const base = { start: 3_000_000, max: 8_000_000, maxWidth: 1920 };
+  const low = abrFor('low', base), auto = abrFor('auto', base), sharp = abrFor('sharp', base), max = abrFor('max', base);
+  assert.ok(low.width <= 1280 && low.bitrate <= 2_500_000);
+  assert.equal(auto.width, new Abr(base).width);
+  assert.ok(sharp.width > auto.width && max.bitrate > sharp.bitrate);
+  assert.equal(max.width, 2560);
+  assert.ok(max.update({ lossPct: 15, rttMs: 30 }).bitrate < PRESETS.max.start);
 });

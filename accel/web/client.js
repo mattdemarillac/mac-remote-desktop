@@ -99,6 +99,7 @@ function connect() {
     } else if (m.type === 'ice') pc.addIceCandidate({ candidate: m.candidate, sdpMid: m.mid }).catch(() => {});
     else if (m.type === 'route') { route = m.route; $('#route').className = m.route; }
     else if (m.type === 'perm') permBanner(m);
+    else if (m.type === 'audio') { micAvailable = m.mic; micDevice = m.device || micDevice; if (!m.mic && micTrack) { micOff(); notice(`The Mac has no "${micDevice}" audio device for the microphone.`); } }
     else if (m.type === 'status') { status = m; renderHud(); }
   };
   ws.onclose = async () => {
@@ -129,6 +130,15 @@ function startPeer(iceServers) {
   pc.onicecandidate = (e) => e.candidate && ws?.readyState === 1 &&
     ws.send(JSON.stringify({ type: 'ice', candidate: e.candidate.candidate, mid: e.candidate.sdpMid }));
   pc.ontrack = (e) => {
+    if (e.track.kind === 'audio') {  // the Mac's sound; the same line carries the iPad microphone back when switched on
+      snd.srcObject = new MediaStream([e.track]);
+      try { e.receiver.jitterBufferTarget = 100; } catch {}
+      try { e.transceiver.direction = 'sendrecv'; } catch {}
+      audioSender = e.transceiver.sender;
+      if (micTrack) audioSender.replaceTrack(micTrack).catch(() => {});
+      snd.play().catch(() => {});
+      return;
+    }
     video.srcObject = e.streams[0] || new MediaStream([e.track]);
     // Ask the decoder/jitter buffer for the least possible buffering: latency over smoothness.
     try { e.receiver.jitterBufferTarget = 0; } catch {}
@@ -136,7 +146,7 @@ function startPeer(iceServers) {
     video.play().catch(() => {});
   };
   pc.ondatachannel = (e) => {
-    if (e.channel.label === 'ctl') ctl = e.channel;
+    if (e.channel.label === 'ctl') { ctl = e.channel; ctl.onopen = () => { sendQuality(); sendScreen(); if (micTrack) ctl.send(JSON.stringify({ t: 'mic', v: 1 })); }; }
     if (e.channel.label === 'ptr') ptr = e.channel;
   };
   pc.onconnectionstatechange = () => {
@@ -146,13 +156,23 @@ function startPeer(iceServers) {
 }
 
 // ---------- receive-side stats -> server (drives bitrate/resolution) ----------
-let statsTimer, prev = null, stallSecs = 0;
+let statsTimer, prev = null, stallSecs = 0, prevAudioEnergy = null;
 function statsLoop() {
   clearInterval(statsTimer);
   statsTimer = setInterval(async () => {
     if (!pc) return;
     let s; try { s = (await pc.getStats()); } catch { return; }
-    let r; s.forEach((v) => { if (v.type === 'inbound-rtp' && v.kind === 'video') r = v; });
+    let r, a; s.forEach((v) => { if (v.type === 'inbound-rtp' && v.kind === 'video') r = v; else if (v.type === 'inbound-rtp' && v.kind === 'audio') a = v; });
+    if (a) {  // "sound" in the Stats readout: packets arriving, and whether the Mac is actually making any noise
+      const e = a.totalAudioEnergy ?? 0;
+      // lost = packets that never arrived, late = jitter buffer ran dry (the sound is then stretched or concealed, which
+      // is what static and crackle are). Both climbing while video is busy means the video is crowding out the sound.
+      const lost = a.packetsLost || 0, tot = (a.packetsReceived || 0) + lost;
+      const conc = a.totalSamplesReceived ? Math.round(((a.concealedSamples || 0) / a.totalSamplesReceived) * 100) : 0;
+      status.snd = `sound ${a.packetsReceived} pkts, lost ${tot ? ((lost / tot) * 100).toFixed(1) : 0}%, jitter ${Math.round((a.jitter || 0) * 1000)} ms, concealed ${conc}%` +
+        `${snd.paused ? ' (blocked: tap the page)' : ''}${prevAudioEnergy !== null && e > prevAudioEnergy ? ' ♪' : ' silent'}`;
+      prevAudioEnergy = e;
+    }
     if (!r) return;
     if (prev) {
       const lost = r.packetsLost - prev.packetsLost, recv = r.packetsReceived - prev.packetsReceived;
@@ -175,7 +195,7 @@ function hudText(t) { $('#hudText').textContent = t; }
 function renderHud() {
   if (!status.fps && status.fps !== 0) return;
   hudText(`${route === 'p2p' ? 'direct' : route === 'relay' ? 'relay' : '…'}  ${status.rtt ?? '–'} ms  ${status.res}\n` +
-    `${status.fps} fps  ${status.kbps} kbps  loss ${status.lossPct.toFixed(1)}%  target ${(status.bitrate / 1e6).toFixed(1)} Mbps`);
+    `${status.fps} fps  ${status.kbps} kbps  loss ${status.lossPct.toFixed(1)}%  target ${(status.bitrate / 1e6).toFixed(1)} Mbps` + (status.snd ? `\n${status.snd}` : ''));
 }
 
 // ---------- input ----------
@@ -323,6 +343,47 @@ let barTimer;
 function showBar() { bar.classList.remove('hide'); clearTimeout(barTimer); barTimer = setTimeout(() => bar.classList.add('hide'), 3500); }
 stage.addEventListener('pointermove', (e) => { if (e.clientY < 70) showBar(); });
 bar.addEventListener('pointerdown', (e) => { e.stopPropagation(); showBar(); });
+// Quality: Low (bad wifi) / Auto / Sharp / Max (good connection, easier to read). Remembered on this device.
+const QUALITIES = ['low', 'auto', 'sharp', 'max'];
+let quality = QUALITIES.includes(localStorage.getItem('macrd-quality')) ? localStorage.getItem('macrd-quality') : 'auto';
+const sendQuality = () => { $('#bQ').textContent = 'Quality: ' + quality[0].toUpperCase() + quality.slice(1); if (ctl?.readyState === 'open') ctl.send(JSON.stringify({ t: 'q', v: quality })); };
+$('#bQ').onclick = () => { quality = QUALITIES[(QUALITIES.indexOf(quality) + 1) % QUALITIES.length]; localStorage.setItem('macrd-quality', quality); sendQuality(); };
+sendQuality();
+// Text size: makes the Mac itself draw bigger text while you are connected. The Mac goes back to normal when you disconnect.
+const SCREENS = ['normal', 'large', 'larger', 'largest'];
+let screenSize = SCREENS.includes(localStorage.getItem('macrd-screen')) ? localStorage.getItem('macrd-screen') : 'normal';
+const sendScreen = () => { $('#bScr').textContent = 'Text: ' + screenSize[0].toUpperCase() + screenSize.slice(1); if (ctl?.readyState === 'open') ctl.send(JSON.stringify({ t: 'screen', v: screenSize })); };
+$('#bScr').onclick = () => { screenSize = SCREENS[(SCREENS.indexOf(screenSize) + 1) % SCREENS.length]; localStorage.setItem('macrd-screen', screenSize); sendScreen(); };
+sendScreen();
+// Sound (Mac -> iPad) and Mic (iPad -> Mac, e.g. for meetings). iOS only lets a page play sound after a tap, so the
+// first touch anywhere unmutes it.
+const snd = $('#snd');
+let soundOn = localStorage.getItem('macrd-sound') !== '0', audioSender = null, micTrack = null, micAvailable = null, micDevice = 'BlackHole';
+const showSound = () => { snd.muted = !soundOn; $('#bSnd').textContent = 'Sound: ' + (soundOn ? 'On' : 'Off'); };
+showSound();
+// iOS counts only a finished tap (touchend / click), not pointerdown, as the gesture that unlocks sound.
+for (const ev of ['touchend', 'click', 'pointerup', 'keydown']) addEventListener(ev, () => { showSound(); if (snd.paused) snd.play().catch(() => {}); }, { capture: true, passive: true });
+$('#bSnd').onclick = () => { soundOn = !soundOn; localStorage.setItem('macrd-sound', soundOn ? '1' : '0'); showSound(); snd.play().catch(() => {}); };
+function notice(t) { const el = $('#perm'); el.textContent = t; el.style.display = 'block'; setTimeout(() => (el.style.display = 'none'), 7000); }
+async function micOff() {
+  micTrack?.stop(); micTrack = null;
+  try { await audioSender?.replaceTrack(null); } catch {}
+  if (ctl?.readyState === 'open') ctl.send(JSON.stringify({ t: 'mic', v: 0 }));
+  $('#bMic').textContent = 'Mic: Off';
+}
+$('#bMic').onclick = async () => {
+  if (micTrack) return micOff();
+  if (micAvailable === false) return notice(`The Mac has no "${micDevice}" audio device, so the microphone has nowhere to go. On the Mac: brew install blackhole-2ch (see the README).`);
+  if (!audioSender) return notice('Sound is not connected yet.');
+  try {
+    const st = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+    micTrack = st.getAudioTracks()[0];
+    micTrack.onended = () => micOff();
+    await audioSender.replaceTrack(micTrack);
+    if (ctl?.readyState === 'open') ctl.send(JSON.stringify({ t: 'mic', v: 1 }));
+    $('#bMic').textContent = 'Mic: On';
+  } catch (e) { notice(e.name === 'NotAllowedError' ? 'Microphone blocked. Allow it for this site in Safari settings.' : 'Microphone error: ' + e.message); }
+};
 $('#bHud').onclick = () => { hud.style.display = hud.style.display === 'block' ? 'none' : 'block'; };
 $('#bFull').onclick = () => (document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen?.());
 document.addEventListener('visibilitychange', () => { if (!document.hidden && (!pc || pc.connectionState !== 'connected')) connect(); });
