@@ -77,30 +77,48 @@ What it adds over Guacamole's VNC path:
 - **iPad input:** direct touch mode by default (tap where you touch, long-press = right click, two-finger drag = scroll)
   or trackpad mode (one finger moves, tap = click, two-finger tap = right click, tap-then-drag = drag), Apple Pencil, Magic Keyboard/trackpad, hardware and software keyboards (text is typed
   layout-independently), sticky ⌘ ⌃ ⌥ ⇧ buttons, and a stats HUD showing direct vs relay, RTT, fps, bitrate and loss.
-- **Auth:** the page signs in against Guacamole's own `/api/tokens` (including the TOTP code), and the server re-validates the token with
+- **Auth:** the page signs in against Guacamole's own `/api/tokens` (including the TOTP code if you have it enabled), and the server re-validates the token with
   Guacamole before it opens a session. Input messages are whitelisted and clamped (`server/input.mjs`) before they reach CGEvent.
 
-Setup (on the Mac):
+### Setup (automatic)
+
+Prerequisites on the Mac: Guacamole running locally (the steps above), Node 20+, Xcode command line tools (`xcode-select --install`), and for the
+public route a Cloudflare tunnel (see "Publish with a Cloudflare Tunnel"). Then one command:
 
 ```sh
-./accel/build-host.sh                 # compile the Swift helper
-cd accel/server && npm install
-npm test                              # unit tests + a real end-to-end session on loopback (never moves your mouse)
-node server.mjs                       # run by hand, or at login via MacRD.app (below)
+./accel/install.sh --tunnel remote.example.com
 ```
 
-To run at login: `./accel/build-launcher.sh` builds `~/Applications/MacRD.app`, a tiny app that starts the server so macOS privacy grants
-attach to a stable app instead of `node` (whose path changes on every Homebrew upgrade). Copy `launchd/macrd-accel.plist.example` to
-`~/Library/LaunchAgents/local.macrd-accel.plist`, fix the paths, and `launchctl bootstrap gui/$(id -u)` it. Then allow **MacRD** in both lists
-below. A shell-launched server uses Terminal's grants instead, which do not apply to launchd jobs.
+It builds the Swift helper, installs the Node dependencies, builds `~/Applications/MacRD.app`, writes and loads a login agent
+(`~/Library/LaunchAgents/local.macrd-accel.plist`, starts at login, restarts if it dies), points the tunnel at it (backup saved as
+`config.yml.bak-pre-macrd`) and restarts `cloudflared`. Leave off `--tunnel` to skip the tunnel step. It is safe to re-run, and it does
+not rebuild MacRD.app unless the source changed (a rebuild makes macOS ask for the permissions again).
 
-1. Grant **Screen Recording** and **Accessibility** (called *Device Control and Data Access* on macOS 27) to the process that launches the server (Terminal for a manual run, MacRD.app under launchd).
-2. Use the ingress from `cloudflared-config.example.yml` for the live tunnel and restart `cloudflared`. It publishes only `/fast/*` and the login call; the Guacamole web app is no longer reachable from the internet (open it locally at `localhost:8080/guacamole`).
-3. On the iPad open `https://remote.example.com/fast/`, then Share -> Add to Home Screen for a full-screen app.
-4. For restrictive networks create a Cloudflare Realtime TURN key and set `CF_TURN_KEY_ID` and `CF_TURN_API_TOKEN` (or `TURN_URLS`,
-   `TURN_USERNAME`, `TURN_CREDENTIAL`). Without TURN it is STUN only, which is direct-or-nothing: the page just reconnects, and Guacamole still works.
+**The one manual step.** macOS will not let a script grant screen or input access. The installer opens both panes; add **MacRD.app** with **+**
+and switch it on in each:
 
-Settings (environment): `FPS` (60), `MAX_WIDTH` (1920), `START_BITRATE` (3 Mbps), `MAX_BITRATE` (8 Mbps), `DISPLAY_ID`, `CURSOR=video` to
+1. **Screen Recording**
+2. **Device Control and Data Access** (called *Accessibility* before macOS 27)
+
+Run `./accel/install.sh` again: it prints `permissions: {"accessibility":true,"screen":true}` and "All set" when both are in. Until then the
+page shows a red banner (input blocked) or a black screen (capture blocked). Then open `https://remote.example.com/fast/` on the iPad, sign in
+with your Guacamole login, and use Share -> Add to Home Screen for a full-screen app.
+
+Why a launcher app: macOS ties those permissions to the app that owns the process tree. Under launchd that would be the bare `node` binary, whose
+path changes on every Homebrew upgrade and which Terminal's grants do not cover. MacRD.app is a stable identity that spawns the server.
+
+What the tunnel exposes: only `/fast/*` and the single login call (`/guacamole/api/tokens`). Guacamole stays on `127.0.0.1:8080` and
+backs authentication only; its web UI is not reachable from the internet (use `http://localhost:8080/guacamole` on the Mac).
+
+Other commands: `./accel/install.sh --uninstall` removes the login agent. `./accel/install.sh --no-load` writes everything without starting
+it. `cd accel/server && npm test` runs the unit tests plus a real end-to-end session on loopback (never moves your mouse). Logs:
+`~/Library/Logs/macrd-accel.log`.
+
+For networks that block direct UDP, add a TURN fallback: create a Cloudflare Realtime TURN key and set `CF_TURN_KEY_ID` and `CF_TURN_API_TOKEN`
+(or `TURN_URLS`, `TURN_USERNAME`, `TURN_CREDENTIAL`) in the environment when you run the installer (for example `CF_TURN_KEY_ID=... CF_TURN_API_TOKEN=... ./accel/install.sh`); it bakes them into the login agent and re-runs keep them. Without TURN it is
+STUN only, which is direct-or-nothing: the page just reconnects.
+
+Settings (same way, as environment variables when running the installer): `FPS` (60), `MAX_WIDTH` (1920), `START_BITRATE` (3 Mbps), `MAX_BITRATE` (8 Mbps), `DISPLAY_ID`, `CURSOR=video` to
 draw the real macOS cursor in the video instead of locally, `ICE_PORT_BEGIN`/`ICE_PORT_END` to pin a UDP range you can forward.
 
 Known limits: one viewer at a time (a new one replaces the old); no audio, clipboard sync back to the iPad, or file transfer yet; the
@@ -142,7 +160,8 @@ local cursor is always an arrow; Safari may claim some ⌘ shortcuts before the 
 | `auto-resolution.sh` | Switch display size only during remote sessions |
 | `cloudflared-config.example.yml` | Tunnel ingress template |
 | `accel/` | WebRTC fast path: Swift capture/encode/input helper, Node server, adaptive bitrate, iPad web client |
-| `launchd/*.example` | Launch agent templates |
+| `accel/install.sh` | One-command setup: build, login agent, tunnel route, permission walkthrough |
+| `launchd/*.example` | Launch agent templates (the installer writes the real one) |
 
 ## License
 
