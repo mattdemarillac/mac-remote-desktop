@@ -1,44 +1,97 @@
 // Browser client: WebRTC video in, input out over data channels. iPad-first.
 const $ = (s) => document.querySelector(s);
 const video = $('#v'), stage = $('#stage'), cursorEl = $('#cursor'), bar = $('#bar'), hud = $('#hud');
-const TOKEN_KEY = 'macrd-token';
-let token = sessionStorage.getItem(TOKEN_KEY);
-let ws, pc, ctl, ptr, cfg = { localCursor: true }, status = {}, route = '', retryTimer, wantRetry = true;
+let ws, pc, ctl, ptr, cfg = { localCursor: true }, status = {}, route = '', retryTimer, wantRetry = true, gotConfig = false;
 
-// ---------- login (Guacamole's own API, TOTP included) ----------
-async function login(u, p, totp) {
-  const body = new URLSearchParams({ username: u, password: p });
-  if (totp) body.set('guac-totp', totp);
-  const r = await fetch('/guacamole/api/tokens', { method: 'POST', body });
-  if (r.ok) { token = (await r.json()).authToken; sessionStorage.setItem(TOKEN_KEY, token); return 'ok'; }
-  const j = await r.json().catch(() => ({}));
-  if (j.type === 'INSUFFICIENT_CREDENTIALS' || (j.expected || []).some((f) => f.name === 'guac-totp')) return 'totp';
-  return 'bad';
+// ---------- login: Better Auth (password, authenticator code, passkey). The session is an httpOnly cookie. ----------
+const WA = window.SimpleWebAuthnBrowser;
+async function api(path, body, method = body ? 'POST' : 'GET') {
+  const r = await fetch('auth' + path, { method, credentials: 'same-origin', headers: body ? { 'Content-Type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined });
+  let data = null; try { data = await r.json(); } catch {}
+  return { ok: r.ok, status: r.status, data };
 }
-function showLogin(err = '') { $('#login').classList.add('show'); $('#err').textContent = err; }
+const errText = (r) => (r.status === 429 ? 'Too many attempts. Wait a few minutes.' : r.data?.message || 'That did not work');
+const err = (t = '') => { $('#err').textContent = t; };
+function showLogin(msg = '') {
+  teardown(); wantRetry = false;
+  $('#login').classList.add('show'); twoStep = false; useBackup = false; $('#trust').checked = true;
+  $('#t').placeholder = '6-digit code'; $('#t').setAttribute('inputmode', 'numeric'); $('#bk').textContent = 'Use a backup code instead';
+  for (const id of ['#u', '#p']) $(id).style.display = ''; for (const id of ['#t', '#trustRow', '#bk']) $(id).style.display = 'none';
+  $('#pk').style.display = WA?.browserSupportsWebAuthn?.() ? '' : 'none';
+  err(msg);
+}
+function loggedIn() { $('#login').classList.remove('show'); $('#p').value = ''; $('#t').value = ''; connect(); }
+
+var twoStep = false, useBackup = false;
 $('#lf').addEventListener('submit', async (e) => {
-  e.preventDefault();
-  const r = await login($('#u').value, $('#p').value, $('#t').value.trim());
-  if (r === 'ok') { $('#login').classList.remove('show'); connect(); }
-  else if (r === 'totp') { $('#t').style.display = ''; $('#t').focus(); $('#err').textContent = $('#t').value ? 'Wrong code' : 'Enter your authenticator code'; }
-  else showLogin('Wrong username or password');
+  e.preventDefault(); err();
+  if (twoStep) {
+    const code = $('#t').value.trim().replace(/\s/g, '');
+    const r = useBackup ? await api('/two-factor/verify-backup-code', { code, trustDevice: $('#trust').checked }) : await api('/two-factor/verify-totp', { code, trustDevice: $('#trust').checked });
+    return r.ok ? loggedIn() : err(errText(r));
+  }
+  const r = await api('/sign-in/username', { username: $('#u').value.trim().toLowerCase(), password: $('#p').value });
+  if (r.ok && r.data?.twoFactorRedirect) {
+    twoStep = true;
+    for (const id of ['#u', '#p', '#pk']) $(id).style.display = 'none';
+    for (const id of ['#t', '#trustRow', '#bk']) $(id).style.display = '';
+    $('#t').focus(); err('Enter the code from your authenticator app');
+  } else if (r.ok) loggedIn(); else err(errText(r));
 });
+$('#bk').onclick = (e) => {
+  e.preventDefault(); useBackup = !useBackup;
+  $('#t').placeholder = useBackup ? 'Backup code' : '6-digit code'; $('#t').removeAttribute('inputmode');
+  $('#bk').textContent = useBackup ? 'Use the authenticator code instead' : 'Use a backup code instead';
+};
+$('#pk').onclick = async () => {
+  err();
+  const o = await api('/passkey/generate-authenticate-options');
+  if (!o.ok) return err(errText(o));
+  let res; try { res = await WA.startAuthentication({ optionsJSON: o.data }); } catch { return err('Passkey cancelled'); }
+  const { clientExtensionResults, ...response } = res;
+  const v = await api('/passkey/verify-authentication', { response });
+  v.ok ? loggedIn() : err(errText(v));
+};
+
+// ---------- security panel: add a passkey, set up an authenticator app, sign out ----------
+const secMsg = (t) => { $('#secMsg').textContent = t || ''; };
+$('#bSec').onclick = () => { $('#sec').classList.add('show'); secMsg(); };
+$('#secClose').onclick = () => $('#sec').classList.remove('show');
+$('#signOut').onclick = async () => { await api('/sign-out', {}); $('#sec').classList.remove('show'); showLogin('Signed out'); };
+$('#addPk').onclick = async () => {
+  secMsg(); const name = $('#pkName').value.trim() || 'This device';
+  const o = await api('/passkey/generate-register-options?name=' + encodeURIComponent(name));
+  if (!o.ok) return secMsg(errText(o));
+  let res; try { res = await WA.startRegistration({ optionsJSON: o.data }); } catch (e) { return secMsg(e.name === 'InvalidStateError' ? 'This device already has a passkey' : 'Passkey cancelled'); }
+  const { clientExtensionResults, ...response } = res;
+  const v = await api('/passkey/verify-registration', { response, name });
+  secMsg(v.ok ? `Passkey "${name}" added. You can now sign in with it.` : errText(v));
+};
+$('#tpStart').onclick = async () => {
+  secMsg(); const r = await api('/two-factor/enable', { password: $('#tpPw').value });
+  if (!r.ok) return secMsg(errText(r));
+  const uri = r.data.totpURI;
+  $('#tpKey').textContent = new URL(uri).searchParams.get('secret'); $('#tpLink').href = uri;
+  $('#tpBackup').textContent = (r.data.backupCodes || []).join('\n'); $('#tpBox').style.display = ''; $('#tpPw').value = '';
+};
+$('#tpVerify').onclick = async () => {
+  const r = await api('/two-factor/verify-totp', { code: $('#tpCode').value.trim() });
+  secMsg(r.ok ? 'Authenticator app is on. It will be asked at your next password sign-in.' : errText(r));
+  if (r.ok) $('#tpBox').style.display = 'none';
+};
 
 // ---------- connection ----------
 function setMsg(t) { $('#msgText').textContent = t || ''; $('#msg').classList.toggle('show', !!t); }
 $('#retry').onclick = () => { setMsg(''); connect(); };
 
 function connect() {
-  if (!token) return showLogin();
-  teardown(); wantRetry = true;
+  teardown(); wantRetry = true; gotConfig = false;
   hudText('connecting…');
   const base = location.pathname.replace(/[^/]*$/, '');
   const mine = ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}${base}ws`);
-  ws.onopen = () => ws.send(JSON.stringify({ type: 'hello', token }));
   ws.onmessage = async (ev) => {
     const m = JSON.parse(ev.data);
-    if (m.type === 'denied') { token = null; sessionStorage.removeItem(TOKEN_KEY); wantRetry = false; showLogin('Session expired, sign in again'); }
-    else if (m.type === 'config') { cfg = m; startPeer(m.iceServers); }
+    if (m.type === 'config') { gotConfig = true; cfg = m; startPeer(m.iceServers); }
     else if (m.type === 'sdp') {
       await pc.setRemoteDescription({ type: m.sdpType, sdp: m.sdp });
       await pc.setLocalDescription(await pc.createAnswer());
@@ -48,7 +101,12 @@ function connect() {
     else if (m.type === 'perm') permBanner(m);
     else if (m.type === 'status') { status = m; renderHud(); }
   };
-  ws.onclose = () => { if (ws === mine && wantRetry) scheduleRetry(); };
+  ws.onclose = async () => {
+    if (ws !== mine || !wantRetry) return;
+    // The server refuses the WebSocket without a valid session cookie; tell "signed out" apart from "network blip".
+    if (!gotConfig && !(await api('/get-session')).data?.session) return showLogin('Signed out. Sign in again.');
+    scheduleRetry();
+  };
 }
 function permBanner(m) {
   const t = !m.accessibility ? 'The Mac is blocking input (Accessibility permission missing). Allow it on the Mac: System Settings > Privacy & Security > Accessibility.'
@@ -63,7 +121,7 @@ function scheduleRetry() {
 function teardown() {
   wantRetry = false; clearInterval(statsTimer);
   try { ws?.close(); } catch {} try { pc?.close(); } catch {}
-  ws = pc = ctl = ptr = null;
+  ws = pc = ctl = ptr = null; route = ''; $('#route').className = '';
 }
 
 function startPeer(iceServers) {
@@ -271,4 +329,5 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden && (!
 window.addEventListener('resize', () => moveTo(pos, cursorEl.style.display === 'block'));
 video.addEventListener('resize', () => moveTo(pos, cursorEl.style.display === 'block'));
 
-showBar(); connect();
+showBar();
+(async () => { const r = await api('/get-session'); r.data?.session ? connect() : showLogin(); })();

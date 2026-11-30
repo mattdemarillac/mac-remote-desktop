@@ -34,6 +34,10 @@
   #err { color: #ff453a; min-height: 1.2em; }
   #kbd { position: fixed; left: -100px; top: 0; width: 20px; height: 20px; opacity: 0; }
   a.alt { color: #8e8e93; font-size: 13px; }
+  #sec { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; background: rgba(0,0,0,.7); z-index: 11; overflow: auto; }
+  #sec.show { display: flex; }
+  #sec .card { width: min(420px, 92vw); max-height: 92vh; overflow: auto; background: #1c1c1e; border-radius: 16px; padding: 16px; display: flex; flex-direction: column; gap: 10px; }
+  #sec .row { display: flex; gap: 8px; } #sec .row .f { flex: 1; min-width: 0; } #sec .row .go { white-space: nowrap; font-size: 15px; padding: 10px 12px; }
 </style>
 </head>
 <body>
@@ -52,6 +56,7 @@
   <button data-mod="ShiftLeft">⇧</button>
   <button data-key="Escape">Esc</button>
   <button data-key="Tab">Tab</button>
+  <button id="bSec">Security</button>
   <button id="bHud">Stats</button>
   <button id="bFull">Full</button>
 </div>
@@ -60,12 +65,34 @@
 
 <div id="login"><form id="lf">
   <h2 style="margin:0">Mac remote</h2>
-  <input class="f" id="u" placeholder="Guacamole username" autocomplete="username" autocapitalize="off">
+  <input class="f" id="u" placeholder="Username" autocomplete="username webauthn" autocapitalize="off" autocorrect="off">
   <input class="f" id="p" type="password" placeholder="Password" autocomplete="current-password">
   <input class="f" id="t" placeholder="6-digit code" inputmode="numeric" autocomplete="one-time-code" style="display:none">
-  <button class="go">Sign in</button><div id="err"></div>
+  <label id="trustRow" style="display:none;color:#8e8e93;font-size:14px"><input type="checkbox" id="trust" checked> Trust this device for 30 days</label>
+  <button class="go" id="go">Sign in</button>
+  <button class="go" id="pk" type="button" style="background:#2c2c2e">Sign in with a passkey</button>
+  <a class="alt" id="bk" href="#" style="display:none">Use a backup code instead</a>
+  <div id="err"></div>
 </form></div>
+<div id="sec">
+  <div class="card">
+    <h3 style="margin:0 0 4px">Security</h3>
+    <div class="row"><input class="f" id="pkName" value="This device" aria-label="Passkey name"><button class="go" id="addPk">Add a passkey</button></div>
+    <div class="row"><input class="f" id="tpPw" type="password" placeholder="Password" autocomplete="current-password"><button class="go" id="tpStart">Set up authenticator app</button></div>
+    <div id="tpBox" style="display:none">
+      <p style="margin:6px 0">Add this key to your authenticator app (or tap the link if your app handles it), then enter the code it shows.</p>
+      <code id="tpKey" style="word-break:break-all;display:block;background:#1c1c1e;padding:8px;border-radius:8px"></code>
+      <a class="alt" id="tpLink" href="#">Open in authenticator app</a>
+      <p style="margin:8px 0 2px">Backup codes. Save them now, they are shown once:</p>
+      <pre id="tpBackup" style="margin:0;background:#1c1c1e;padding:8px;border-radius:8px;white-space:pre-wrap"></pre>
+      <div class="row"><input class="f" id="tpCode" placeholder="6-digit code" inputmode="numeric"><button class="go" id="tpVerify">Turn on</button></div>
+    </div>
+    <div class="row"><button class="go" id="signOut" style="background:#3a3a3c">Sign out</button><button class="go" id="secClose" style="background:#3a3a3c">Close</button></div>
+    <div id="secMsg" style="min-height:1.2em"></div>
+  </div>
+</div>
 <div id="msg"><div id="msgText"></div><button class="go" id="retry" style="padding:10px 22px">Reconnect</button></div>
+<script src="vendor/webauthn.js"></script>
 <script src="client.js" type="module"></script>
 </body>
 </html>

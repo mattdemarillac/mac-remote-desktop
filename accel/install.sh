@@ -7,7 +7,7 @@
 #   ./accel/install.sh --no-load                 write everything but do not start it (used by tests)
 #
 # Environment: any server setting you export (CF_TURN_KEY_ID, CF_TURN_API_TOKEN, TURN_*, FPS, MAX_WIDTH, ...) is baked into the agent.
-#              GUAC_URL (default http://127.0.0.1:8080/guacamole), PORT (8090), MACRD_NODE (node binary),
+#              PUBLIC_URL (https://remote.example.com; implied by --tunnel), PORT (8090), MACRD_NODE (node binary),
 #              APP_DIR (~/Applications), AGENT_DIR (~/Library/LaunchAgents), CLOUDFLARED_CONFIG (~/.cloudflared/config.yml)
 set -eu
 
@@ -16,7 +16,6 @@ APP_DIR=${APP_DIR:-$HOME/Applications}
 AGENT_DIR=${AGENT_DIR:-$HOME/Library/LaunchAgents}
 CF_CONFIG=${CLOUDFLARED_CONFIG:-$HOME/.cloudflared/config.yml}
 PORT=${PORT:-8090}
-GUAC_URL=${GUAC_URL:-http://127.0.0.1:8080/guacamole}
 LABEL=local.macrd-accel
 PLIST="$AGENT_DIR/$LABEL.plist"
 LOG="$HOME/Library/Logs/macrd-accel.log"
@@ -52,9 +51,14 @@ NODE=${MACRD_NODE:-$(command -v node || true)}
 command -v swiftc >/dev/null || { echo "swiftc not found (xcode-select --install)" >&2; exit 1; }
 command -v npm >/dev/null || { echo "npm not found" >&2; exit 1; }
 NODE_MAJOR=$("$NODE" -p 'process.versions.node.split(".")[0]')
-[ "$NODE_MAJOR" -ge 20 ] || { echo "node 20+ required (found $NODE_MAJOR)" >&2; exit 1; }
-curl -fsS -m 5 -o /dev/null "$GUAC_URL/" 2>/dev/null && echo "Guacamole reachable at $GUAC_URL" \
-  || echo "WARNING: Guacamole is not answering at $GUAC_URL; logins will fail until it is up (docker compose up -d)."
+[ "$NODE_MAJOR" -ge 24 ] || { echo "node 24+ required for the built-in SQLite (found $NODE_MAJOR)" >&2; exit 1; }
+
+# The address you open on the iPad. Passkeys are bound to its hostname, so keep it stable.
+[ -n "$TUNNEL" ] && PUBLIC_URL="https://$TUNNEL"
+if [ -z "${PUBLIC_URL:-}" ] && [ -f "$PLIST" ]; then PUBLIC_URL=$(plutil -extract EnvironmentVariables.PUBLIC_URL raw "$PLIST" 2>/dev/null || true); fi
+[ -n "${PUBLIC_URL:-}" ] || { echo "Which address will you open on the iPad? Run again with --tunnel remote.example.com (or PUBLIC_URL=https://...)." >&2; exit 1; }
+PUBLIC_URL=${PUBLIC_URL%/}
+echo "public address: $PUBLIC_URL"
 
 say "Building the capture/encode/input helper"
 if stale "$ROOT/bin/macrd-host" "$ROOT/host/macrd-host.swift"; then "$ROOT/build-host.sh"; else echo "up to date"; fi
@@ -86,7 +90,7 @@ cat > "$PLIST" <<EOF
   <key>WorkingDirectory</key><string>$ROOT/server</string>
   <key>EnvironmentVariables</key><dict>
     <key>PORT</key><string>$PORT</string>
-    <key>GUAC_URL</key><string>$GUAC_URL</string>
+    <key>PUBLIC_URL</key><string>$PUBLIC_URL</string>
     <key>MACRD_NODE</key><string>$NODE</string>$EXTRA
   </dict>
   <key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>ThrottleInterval</key><integer>5</integer>
@@ -105,9 +109,9 @@ if [ -n "$TUNNEL" ]; then
 $T
 $C
 ingress:
-  # Only the WebRTC fast path and its single login call are public. Guacamole itself stays local.
+  # Only the fast path (page, login, signaling) is public.
   - hostname: $TUNNEL
-    path: ^/(fast(/.*)?|guacamole/api/tokens)\$
+    path: ^/fast(/.*)?\$
     service: http://localhost:$PORT
   - service: http_status:404
 EOF
@@ -151,5 +155,13 @@ MSG
 esac
 
 echo
-echo "Open https://${TUNNEL:-<your-hostname>}/fast/ on the iPad and sign in with your Guacamole login."
+USERS=$(cd "$ROOT/server" && PUBLIC_URL="$PUBLIC_URL" "$NODE" users.mjs list 2>/dev/null | grep -c . || true)
+if [ "${USERS:-0}" = 0 ]; then
+  say "No accounts yet: create yours (it asks for a password, 12+ characters)"
+  echo "  PUBLIC_URL=$PUBLIC_URL $NODE $ROOT/server/users.mjs add <username>"
+else
+  echo "Accounts: $USERS (manage with: PUBLIC_URL=$PUBLIC_URL $NODE $ROOT/server/users.mjs list|add|passwd|remove)"
+fi
+echo
+echo "Open $PUBLIC_URL/fast/ on the iPad and sign in. Then tap Security to add a passkey and an authenticator app."
 echo "Log: $LOG"

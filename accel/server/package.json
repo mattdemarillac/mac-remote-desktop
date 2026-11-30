@@ -6,12 +6,19 @@
   "scripts": {
     "start": "node server.mjs",
     "test": "node --test abr.test.mjs && node selftest.mjs",
+    "users": "node users.mjs",
     "build": "../build-host.sh"
   },
   "type": "module",
   "dependencies": {
+    "@better-auth/passkey": "^1.7.29",
+    "@simplewebauthn/browser": "^13.3.0",
+    "better-auth": "^1.7.29",
     "node-datachannel": "^0.33.7",
     "ws": "^8.23.1"
   },
-  "private": true
+  "private": true,
+  "devDependencies": {
+    "otpauth": "^9.6.0"
+  }
 }

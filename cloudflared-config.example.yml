@@ -1,10 +1,9 @@
-# Copy to ~/.cloudflared/config.yml and fill in the placeholders.
+# Copy to ~/.cloudflared/config.yml and fill in the placeholders (or let ./accel/install.sh --tunnel write the ingress).
 tunnel: <TUNNEL_ID>
 credentials-file: /Users/<you>/.cloudflared/<TUNNEL_ID>.json
 ingress:
-  # Only the WebRTC fast path (accel/) and its single login call are public. Video flows peer-to-peer over UDP, not through here.
-  # Guacamole itself stays local (127.0.0.1:8080): the accel server validates logins against it.
+  # Only the fast path (page, login, signaling) is public. Video flows peer-to-peer over UDP, not through here.
   - hostname: remote.example.com
-    path: ^/(fast(/.*)?|guacamole/api/tokens)$
+    path: ^/fast(/.*)?$
     service: http://localhost:8090
   - service: http_status:404

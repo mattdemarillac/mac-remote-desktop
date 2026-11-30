@@ -1,56 +1,82 @@
-// End-to-end check of the real pipeline on this Mac: Guacamole auth -> signaling -> WebRTC (loopback ICE)
-// -> hardware-encoded video RTP -> data-channel input -> sanitiser. Input injection is replaced by a logger
-// so running this never moves your real mouse. Needs Screen Recording permission for the capture half.
+// End-to-end check of the real pipeline on this Mac: account created with the CLI -> password login ->
+// TOTP -> session cookie -> WebSocket -> WebRTC (loopback ICE) -> hardware-encoded video RTP -> data-channel
+// input -> sanitiser. Input injection is replaced by a logger, so running this never moves your real mouse.
+// Needs Screen Recording permission for the capture half.
 //   node selftest.mjs
-import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import WebSocket from 'ws';
+import * as OTPAuth from 'otpauth';
 import nodeDataChannel from 'node-datachannel';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'macrd-'));
+const dataDir = path.join(tmp, 'data');
 const inputLog = path.join(tmp, 'input.log');
-const GOOD = 'goodtoken0123456789abcd';
+const PORT = 18090, URL_ = `http://localhost:${PORT}`, PW = 'correct horse battery staple';
 const real = path.join(here, '../bin/macrd-host');
 const wrapper = path.join(tmp, 'host.sh');
 fs.writeFileSync(wrapper, `#!/bin/sh\n[ "$1" = input ] && exec cat >> "${inputLog}"\nexec "${real}" "$@"\n`, { mode: 0o755 });
 
-const guac = http.createServer((req, res) => {
-  const ok = req.url.includes(`token=${GOOD}`) && req.url.includes('/connectionGroups/ROOT/tree');
-  res.writeHead(ok ? 200 : 403).end('{}');
-}).listen(18080, '127.0.0.1');
+const env = { ...process.env, DATA_DIR: dataDir, PUBLIC_URL: URL_, PORT: String(PORT), HOST_BIN: wrapper, STUN_URLS: '' };
+const add = spawnSync('node', [path.join(here, 'users.mjs'), 'add', 'tester'], { env, input: PW + '\n', encoding: 'utf8' });
+assert.equal(add.status, 0, add.stderr);
+console.log('ok  account created with users.mjs');
 
-const srv = spawn('node', [path.join(here, 'server.mjs')], {
-  env: { ...process.env, PORT: '18090', GUAC_URL: 'http://127.0.0.1:18080/guacamole', HOST_BIN: wrapper, STUN_URLS: '' },
-  stdio: ['ignore', 'inherit', 'inherit'],
-});
-const cleanup = () => { srv.kill(); guac.close(); };
+const srv = spawn('node', [path.join(here, 'server.mjs')], { env, stdio: ['ignore', 'inherit', 'inherit'] });
+const cleanup = () => { srv.kill(); fs.rmSync(tmp, { recursive: true, force: true }); };
 const fail = (e) => { console.error('FAIL:', e); cleanup(); process.exit(1); };
-setTimeout(() => fail('timeout'), 40_000);
-await new Promise((r) => setTimeout(r, 1200));
+setTimeout(() => fail('timeout'), 60_000);
+process.on('uncaughtException', (e) => fail(e.stack || e));  // never leave the server child running
+process.on('unhandledRejection', (e) => fail(e?.stack || e));
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+for (let i = 0; i < 40; i++) { try { if ((await fetch(`${URL_}/fast/healthz`)).ok) break; } catch {} await sleep(250); }
 
-const open = () => new Promise((res) => { const w = new WebSocket('ws://127.0.0.1:18090/fast/ws'); w.on('open', () => res(w)); });
+const post = async (p, body, cookie) => {
+  const r = await fetch(`${URL_}/fast/auth${p}`, { method: 'POST', headers: { 'content-type': 'application/json', origin: URL_, ...(cookie ? { cookie } : {}) }, body: JSON.stringify(body) });
+  return { status: r.status, json: await r.json().catch(() => null), cookie: r.headers.getSetCookie().map((c) => c.split(';')[0]).join('; ') };
+};
+const wsTry = (cookie, origin = URL_) => new Promise((res) => {
+  const w = new WebSocket(`ws://localhost:${PORT}/fast/ws`, { headers: { origin, ...(cookie ? { cookie } : {}) } });
+  w.on('open', () => res({ ok: true, w })); w.on('unexpected-response', (_q, r) => res({ ok: false, status: r.statusCode })); w.on('error', () => {});
+});
 
-// 1. a bad token is refused
-{
-  const w = await open();
-  const denied = new Promise((r) => w.on('message', (d) => JSON.parse(d).type === 'denied' && r(true)));
-  w.send(JSON.stringify({ type: 'hello', token: 'x'.repeat(20) }));
-  assert.ok(await denied); console.log('ok  bad token refused');
-}
+// 1. account rules
+assert.equal((await post('/sign-in/username', { username: 'tester', password: 'wrong wrong wrong' })).status, 401);
+assert.notEqual((await post('/sign-up/email', { email: 'x@macrd.invalid', password: 'password-123456', name: 'x' })).status, 200, 'public sign-up must be closed');
+console.log('ok  wrong password refused, public sign-up closed');
 
-// 2. a good token negotiates a session
-const w = await open();
+// 2. password login, then add TOTP like the Security panel does
+let s = await post('/sign-in/username', { username: 'tester', password: PW });
+assert.equal(s.status, 200); assert.ok(s.cookie);
+assert.equal((await wsTry(null)).status, 401);
+assert.equal((await wsTry(s.cookie, 'https://evil.example')).status, 403);
+console.log('ok  websocket refused without a session (401) and from another origin (403)');
+const en = await post('/two-factor/enable', { password: PW }, s.cookie);
+assert.equal(en.status, 200);
+const totp = OTPAuth.URI.parse(en.json.totpURI);
+assert.equal((await post('/two-factor/verify-totp', { code: totp.generate() }, s.cookie)).status, 200);
+s = await post('/sign-in/username', { username: 'tester', password: PW });
+assert.equal(s.json.twoFactorRedirect, true, 'TOTP must now be required');
+assert.equal((await post('/two-factor/verify-totp', { code: '000000' }, s.cookie)).status === 200, false);
+const v = await post('/two-factor/verify-totp', { code: totp.generate() }, s.cookie);
+assert.equal(v.status, 200);
+const session = v.cookie || s.cookie;
+console.log('ok  TOTP required after password, wrong code refused, right code gives a session');
+
+// 3. authenticated websocket negotiates a WebRTC session
+const { ok, w } = await wsTry(session);
+assert.ok(ok, 'websocket should open with a valid session');
 const pc = new nodeDataChannel.PeerConnection('client', { iceServers: [] });
 let rtpBytes = 0, rtpPackets = 0, ctl, ptr, route, statusMsg;
 pc.onLocalDescription((sdp, type) => w.send(JSON.stringify({ type: 'sdp', sdp, sdpType: type })));
 pc.onLocalCandidate((candidate, mid) => w.send(JSON.stringify({ type: 'ice', candidate, mid })));
-pc.onTrack((t) => t.onMessage((m) => { rtpBytes += m.length; rtpPackets++; }));
+let trackSeen = false, firstRtpAt = 0;
+let trk; pc.onTrack((t) => { trk = t; trackSeen = true; t.onMessage((m) => { if (!rtpPackets) firstRtpAt = Date.now(); rtpBytes += m.length; rtpPackets++; }); });
 pc.onDataChannel((dc) => { if (dc.getLabel() === 'ctl') { ctl = dc; dc.onMessage(() => {}); } else ptr = dc; });
 w.on('message', (d) => {
   const m = JSON.parse(d);
@@ -59,13 +85,11 @@ w.on('message', (d) => {
   else if (m.type === 'route') route = m.route;
   else if (m.type === 'status') statusMsg = m;
 });
-w.send(JSON.stringify({ type: 'hello', token: GOOD }));
-
-const until = async (f, ms = 15000) => { const t = Date.now(); while (!f()) { if (Date.now() - t > ms) throw new Error('waiting: ' + f); await new Promise((r) => setTimeout(r, 100)); } };
+const until = async (f, ms = 15000) => { const t = Date.now(); while (!f()) { if (Date.now() - t > ms) throw new Error('waiting: ' + f); await sleep(100); } };
 await until(() => ctl?.isOpen() && ptr?.isOpen());
 console.log('ok  data channels open, route =', route ?? '(pending)');
 
-// 3. input: valid events pass, hostile ones are dropped before the OS helper sees them
+// 4. input: valid events pass, hostile ones are dropped before the OS helper sees them
 ctl.sendMessage(JSON.stringify({ t: 'd', b: 0, x: 0.25, y: 0.5 }));
 ctl.sendMessage(JSON.stringify({ t: 'k', c: 'KeyA', d: 1 }));
 ctl.sendMessage(JSON.stringify({ t: 'k', c: '../../etc', d: 1 }));
@@ -74,16 +98,25 @@ ctl.sendMessage('not json');
 ptr.sendMessage(JSON.stringify({ t: 'm', x: 9, y: -3 }));  // clamped to 1,0
 ctl.sendMessage(JSON.stringify({ t: 'stats', lossPct: 0, freezes: 0 }));
 
-// 4. video flows (screen changes are needed to produce frames; the first keyframe always comes)
-await until(() => rtpPackets > 0 && statusMsg && fs.existsSync(inputLog) && fs.readFileSync(inputLog, 'utf8').includes('"t":"m"'), 20000);
+// 5. video flows
+await until(() => rtpPackets > 0 && statusMsg && fs.existsSync(inputLog) && fs.readFileSync(inputLog, 'utf8').includes('"t":"m"'), 20000).catch((e) => {
+  console.error('diagnostics:', { trackOpen: trk?.isOpen?.(), pcState: pc.state(), bytesReceived: pc.bytesReceived(), bytesSent: pc.bytesSent(), sel: pc.getSelectedCandidatePair(), trackSeen, rtpPackets, statusMsg, inputLog: fs.existsSync(inputLog) ? fs.readFileSync(inputLog, 'utf8') : '(none)' });
+  throw e;
+});
 const lines = fs.readFileSync(inputLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
 assert.deepEqual(lines.find((l) => l.t === 'd'), { t: 'd', b: 0, x: 0.25, y: 0.5 });
 assert.ok(lines.find((l) => l.t === 'k' && l.c === 'KeyA'));
 assert.ok(!lines.find((l) => l.c === '../../etc' || l.t === 'bogus'), 'hostile input leaked');
 assert.deepEqual(lines.find((l) => l.t === 'm'), { t: 'm', x: 1, y: 0 });
-console.log(`ok  input sanitised (${lines.length} events forwarded of 6 sent, 3 rejected)`);
+console.log(`ok  input sanitised (${lines.length} events forwarded, hostile ones dropped)`);
 console.log(`ok  video: ${rtpPackets} RTP packets, ${(rtpBytes / 1024).toFixed(0)} KiB;  route=${route}  abr=${JSON.stringify(statusMsg)}`);
 assert.ok(rtpBytes > 5000);
 
-cleanup(); fs.rmSync(tmp, { recursive: true, force: true });
+// 6. brute force is throttled: repeated wrong passwords hit the rate limit
+let limited = 0;
+for (let i = 0; i < 10 && !limited; i++) if ((await post('/sign-in/username', { username: 'tester', password: 'wrong wrong wrong' })).status === 429) limited = i + 1;
+assert.ok(limited, 'repeated wrong passwords must be rate limited (429)');
+console.log(`ok  brute force throttled: 429 after ${limited} more wrong passwords`);
+
+cleanup();
 console.log('PASS'); process.exit(0);

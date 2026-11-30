@@ -1,7 +1,7 @@
-// macrd accel server: WebRTC fast path next to Guacamole.
+// macrd accel server: remote desktop over WebRTC.
 //   browser <== WebRTC (UDP, P2P via ICE; TURN only if needed) ==> this process <== pipes ==> macrd-host
-// Signaling and the web client ride the existing HTTPS tunnel under /fast/. Auth is Guacamole's own
-// login (incl. TOTP): the client sends its Guacamole token and we validate it against Guacamole.
+// Signaling and the web client ride the HTTPS tunnel under /fast/. Login (password, TOTP, passkeys) is
+// Better Auth (auth.mjs); the WebSocket is only accepted for a valid session cookie.
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -11,6 +11,8 @@ import { WebSocketServer } from 'ws';
 import nodeDataChannel from 'node-datachannel';
 import { Abr } from './abr.mjs';
 import { sanitize } from './input.mjs';
+import { toNodeHandler } from 'better-auth/node';
+import { createAuth, sessionFromHeaders, listUsers, BASE_PATH } from './auth.mjs';
 
 const { PeerConnection, Video, RtpPacketizationConfig, H264RtpPacketizer, RtcpSrReporter, RtcpNackResponder, PacingHandler } = nodeDataChannel;
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -19,8 +21,8 @@ const env = (k, d) => process.env[k] ?? d;
 const cfg = {
   host: env('HOST', '127.0.0.1'),
   port: +env('PORT', 8090),
-  guacUrl: env('GUAC_URL', 'http://127.0.0.1:8080/guacamole').replace(/\/$/, ''),
-  guacSource: env('GUAC_DATASOURCE', 'postgresql'),
+  publicUrl: env('PUBLIC_URL', 'http://localhost:8090').replace(/\/$/, ''),  // what the iPad opens; passkeys bind to its hostname
+  dataDir: env('DATA_DIR', path.join(here, '../data')),
   hostBin: env('HOST_BIN', path.join(here, '../bin/macrd-host')),
   display: env('DISPLAY_ID', ''),
   fps: +env('FPS', 60),
@@ -37,19 +39,14 @@ const cfg = {
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 
 // ---------- auth ----------
-async function validToken(token) {
-  if (typeof token !== 'string' || !/^[A-Za-z0-9]{16,128}$/.test(token)) return false;
-  try {
-    const r = await fetch(`${cfg.guacUrl}/api/session/data/${cfg.guacSource}/connectionGroups/ROOT/tree?token=${token}`,
-      { signal: AbortSignal.timeout(4000) });
-    return r.ok;
-  } catch (e) { log('guacamole auth check failed:', e.message); return false; }
-}
+const auth = await createAuth({ dataDir: cfg.dataDir, publicUrl: cfg.publicUrl });
+const authHandler = toNodeHandler(auth);
+const origin = new URL(cfg.publicUrl).origin;
 
 // ---------- ICE servers ----------
 // Returns [browserIceServers, serverIceStrings]. Cloudflare TURN credentials are minted per session.
 async function iceServers() {
-  const browser = [{ urls: cfg.stun }];
+  const browser = cfg.stun.length ? [{ urls: cfg.stun }] : [];  // an entry with no URLs makes RTCPeerConnection throw
   const server = [...cfg.stun];
   const add = (urls, username, credential) => {
     browser.push({ urls, username, credential });
@@ -110,8 +107,11 @@ class Session {
   async start() {
     const [browserIce, serverIce] = await iceServers();
     this.send({ type: 'config', iceServers: browserIce, localCursor: cfg.localCursor, fps: cfg.fps });
+    // Negotiate once, explicitly, after the video track and channels exist. With auto-negotiation libdatachannel offers
+    // as soon as the first channel is created, racing addTrack: the client can then answer an offer with no video.
     const pc = this.pc = new PeerConnection('macrd', {
       iceServers: serverIce,
+      disableAutoNegotiation: true,
       ...(cfg.portBegin ? { portRangeBegin: cfg.portBegin, portRangeEnd: cfg.portEnd } : {}),
     });
     pc.onLocalDescription((sdp, type) => this.send({ type: 'sdp', sdp, sdpType: type }));
@@ -168,8 +168,11 @@ class Session {
     this.cap.stdout.on('data', (d) => reader.push(d));
     this.cap.stdin.on('error', () => {});
     this.cap.on('exit', (c) => { log('capture exited', c); if (!this.closed) setTimeout(() => !this.closed && this.startHost(), 1500); });
-    this.inp = spawn(cfg.hostBin, ['input', ...(cfg.display ? ['--display', cfg.display] : [])], { stdio: ['pipe', 'ignore', 'inherit'] });
-    this.inp.stdin.on('error', () => {});
+    // One input helper per session. Capture may restart many times; spawning input here each time leaked a helper per restart.
+    if (!this.inp || this.inp.exitCode !== null) {
+      this.inp = spawn(cfg.hostBin, ['input', ...(cfg.display ? ['--display', cfg.display] : [])], { stdio: ['pipe', 'ignore', 'inherit'] });
+      this.inp.stdin.on('error', () => {});
+    }
   }
 
   host(cmd) { this.cap?.stdin.writable && this.cap.stdin.write(cmd + '\n'); }
@@ -229,25 +232,22 @@ class Session {
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css', '.svg': 'image/svg+xml', '.webmanifest': 'application/manifest+json' };
 const webDir = path.join(here, '../web');
 
+function sendFile(res, file, headers) {  // a missing or unreadable file is a 404, never a crash
+  if (!fs.existsSync(file)) { res.writeHead(404).end('not found'); return; }
+  res.writeHead(200, headers);
+  fs.createReadStream(file).on('error', () => res.destroy()).pipe(res);
+}
+
 const server = http.createServer(async (req, res) => {
   let p = new URL(req.url, 'http://x').pathname;
-  // Login is Guacamole's own endpoint. Forward only that one call, so the page can sign in when it is
-  // opened directly on this port (behind the tunnel /guacamole goes to Guacamole itself).
-  if (req.method === 'POST' && p === '/guacamole/api/tokens') {
-    const chunks = []; let n = 0;
-    for await (const c of req) { if ((n += c.length) > 4096) { res.writeHead(413).end(); return; } chunks.push(c); }
-    try {
-      const h = { 'Content-Type': 'application/x-www-form-urlencoded' };
-      if (req.headers['cf-connecting-ip']) h['CF-Connecting-IP'] = req.headers['cf-connecting-ip'];  // keep the real IP for Guacamole's ban logic
-      const r = await fetch(`${cfg.guacUrl}/api/tokens`, { method: 'POST', headers: h, body: Buffer.concat(chunks), signal: AbortSignal.timeout(8000) });
-      res.writeHead(r.status, { 'Content-Type': r.headers.get('content-type') ?? 'application/json', 'Cache-Control': 'no-store' }).end(Buffer.from(await r.arrayBuffer()));
-    } catch { res.writeHead(502).end(); }
-    return;
-  }
+  if (p.startsWith(BASE_PATH + '/')) return authHandler(req, res);
   if (p === cfg.base) { res.writeHead(301, { Location: cfg.base + '/' }).end(); return; }
   if (p.startsWith(cfg.base + '/')) p = p.slice(cfg.base.length);
   if (p === '/healthz') { res.writeHead(200).end('ok'); return; }
   if (p === '/') p = '/index.html';
+  if (p === '/vendor/webauthn.js') {  // SimpleWebAuthn browser bundle, served locally (no CDN, no build step)
+    return sendFile(res, path.join(here, 'node_modules/@simplewebauthn/browser/dist/bundle/index.umd.min.js'), { 'Content-Type': MIME['.js'], 'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff' });
+  }
   const file = path.normalize(path.join(webDir, p));
   if (!file.startsWith(webDir + path.sep) || !fs.existsSync(file) || !fs.statSync(file).isFile()) { res.writeHead(404).end('not found'); return; }
   res.writeHead(200, {
@@ -255,37 +255,36 @@ const server = http.createServer(async (req, res) => {
     'Cache-Control': 'no-cache',
     'X-Content-Type-Options': 'nosniff',
     'Referrer-Policy': 'no-referrer',
+    'X-Frame-Options': 'DENY',
+    'Content-Security-Policy': "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'",
   });
-  fs.createReadStream(file).pipe(res);
+  fs.createReadStream(file).on('error', () => res.destroy()).pipe(res);
 });
 
 const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
-server.on('upgrade', (req, sock, head) => {
+server.on('upgrade', async (req, sock, head) => {
   const p = new URL(req.url, 'http://x').pathname;
-  if (p !== '/ws' && p !== cfg.base + '/ws') { sock.destroy(); return; }
-  wss.handleUpgrade(req, sock, head, (ws) => wss.emit('connection', ws));
+  const deny = (code, why) => { log('websocket refused:', why); sock.write(`HTTP/1.1 ${code}\r\nConnection: close\r\n\r\n`); sock.destroy(); };
+  if (p !== '/ws' && p !== cfg.base + '/ws') return sock.destroy();
+  if (req.headers.origin !== origin) return deny('403 Forbidden', `bad origin ${req.headers.origin}`);  // blocks other sites riding your cookie
+  const sess = await sessionFromHeaders(auth, req.headers);
+  if (!sess) return deny('401 Unauthorized', 'no valid session');
+  wss.handleUpgrade(req, sock, head, (ws) => wss.emit('connection', ws, sess.user));
 });
 
-wss.on('connection', (ws) => {
-  let session = null, authed = false;
-  const dropTimer = setTimeout(() => !authed && ws.close(), 10_000);  // must authenticate quickly
-  ws.on('message', async (data) => {
-    let m; try { m = JSON.parse(data.toString()); } catch { return; }
-    if (!authed) {
-      if (m.type !== 'hello') return;
-      if (!(await validToken(m.token))) { ws.send(JSON.stringify({ type: 'denied' })); ws.close(); return; }
-      authed = true; clearTimeout(dropTimer);
-      active?.close();  // newest viewer wins: reconnecting from the iPad never waits for a stale session
-      session = active = new Session(ws);
-      session.start().catch((e) => { log('start failed:', e); session.close(); });
-      return;
-    }
-    session?.signal(m);
-  });
-  ws.on('close', () => { clearTimeout(dropTimer); session?.close(); });
+wss.on('connection', (ws, user) => {
+  active?.close();  // newest viewer wins: reconnecting from the iPad never waits for a stale session
+  const session = active = new Session(ws);
+  log(`viewer connected: ${user.username || user.name}`);
+  session.start().catch((e) => { log('start failed:', e); session.close(); });
+  ws.on('message', (data) => { let m; try { m = JSON.parse(data.toString()); } catch { return; } session.signal(m); });
+  ws.on('close', () => session.close());
 });
 
 execFile(cfg.hostBin, ['check'], { timeout: 5000 }, (e, out) => log('macOS permissions for this process:', e ? 'check failed: ' + e.message : out.trim()));
-server.listen(cfg.port, cfg.host, () => log(`macrd accel on http://${cfg.host}:${cfg.port}${cfg.base}/ (guacamole: ${cfg.guacUrl})`));
+const accounts = await listUsers(auth);
+if (!accounts.length) log(`NO ACCOUNTS: nobody can sign in. Create one: PUBLIC_URL=${cfg.publicUrl} node ${path.join(here, 'users.mjs')} add <username>`);
+else log(`accounts: ${accounts.map((u) => u.username + (u.twoFactor ? ' (2fa)' : '')).join(', ')}`);
+server.listen(cfg.port, cfg.host, () => log(`macrd accel on http://${cfg.host}:${cfg.port}${cfg.base}/ (public url: ${cfg.publicUrl})`));
 process.on('SIGINT', () => { active?.close(); process.exit(0); });
 process.on('SIGTERM', () => { active?.close(); process.exit(0); });

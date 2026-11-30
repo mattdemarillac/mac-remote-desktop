@@ -5,7 +5,7 @@
   <key>ProgramArguments</key><array><string>/Users/YOU/Applications/MacRD.app/Contents/MacOS/macrd-launcher</string><string>/Users/YOU/mac-remote-desktop/accel/server/server.mjs</string></array>
   <key>EnvironmentVariables</key><dict>
     <key>PORT</key><string>8090</string>
-    <key>GUAC_URL</key><string>http://127.0.0.1:8080/guacamole</string>
+    <key>PUBLIC_URL</key><string>https://remote.example.com</string>
     <!-- Optional TURN fallback for networks that block direct UDP (Cloudflare Realtime TURN):
     <key>CF_TURN_KEY_ID</key><string>...</string><key>CF_TURN_API_TOKEN</key><string>...</string> -->
   </dict>
