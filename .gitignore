@@ -1,0 +1,6 @@
+.env
+init/
+build-src/
+*.bak
+*.log
+admin-password.txt

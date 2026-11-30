@@ -1,0 +1,7 @@
+# Copy to ~/.cloudflared/config.yml and fill in the placeholders.
+tunnel: <TUNNEL_ID>
+credentials-file: /Users/<you>/.cloudflared/<TUNNEL_ID>.json
+ingress:
+  - hostname: remote.example.com
+    service: http://localhost:8080
+  - service: http_status:404
