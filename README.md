@@ -11,11 +11,6 @@ Reach your Mac's screen from a browser (an iPad, say) using open-source parts yo
 browser -> HTTPS (tunnel) -> Guacamole (127.0.0.1:8080) -> guacd -> macOS Screen Sharing (:5900)
 ```
 
-## Status
-
-Working end to end. **Input lag is the open problem**: Apple's VNC server through a browser canvas can feel slow,
-especially on older iPads, because a Retina Mac streams millions of pixels per frame. See [Performance](#performance).
-
 ## Setup
 
 Requirements: Docker or OrbStack, Homebrew, a domain on Cloudflare (for the tunnel).
