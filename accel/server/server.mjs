@@ -285,6 +285,7 @@ wss.on('connection', (ws) => {
   ws.on('close', () => { clearTimeout(dropTimer); session?.close(); });
 });
 
+execFile(cfg.hostBin, ['check'], { timeout: 5000 }, (e, out) => log('macOS permissions for this process:', e ? 'check failed: ' + e.message : out.trim()));
 server.listen(cfg.port, cfg.host, () => log(`macrd accel on http://${cfg.host}:${cfg.port}${cfg.base}/ (guacamole: ${cfg.guacUrl})`));
 process.on('SIGINT', () => { active?.close(); process.exit(0); });
 process.on('SIGTERM', () => { active?.close(); process.exit(0); });

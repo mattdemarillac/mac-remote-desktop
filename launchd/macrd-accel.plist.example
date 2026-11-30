@@ -2,7 +2,7 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>Label</key><string>local.macrd-accel</string>
-  <key>ProgramArguments</key><array><string>/opt/homebrew/bin/node</string><string>/Users/YOU/mac-remote-desktop/accel/server/server.mjs</string></array>
+  <key>ProgramArguments</key><array><string>/Users/YOU/Applications/MacRD.app/Contents/MacOS/macrd-launcher</string><string>/Users/YOU/mac-remote-desktop/accel/server/server.mjs</string></array>
   <key>EnvironmentVariables</key><dict>
     <key>PORT</key><string>8090</string>
     <key>GUAC_URL</key><string>http://127.0.0.1:8080/guacamole</string>

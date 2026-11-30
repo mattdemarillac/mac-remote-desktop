@@ -86,10 +86,15 @@ Setup (on the Mac):
 ./accel/build-host.sh                 # compile the Swift helper
 cd accel/server && npm install
 npm test                              # unit tests + a real end-to-end session on loopback (never moves your mouse)
-node server.mjs                       # or launchd/macrd-accel.plist.example to run at login
+node server.mjs                       # run by hand, or at login via MacRD.app (below)
 ```
 
-1. Grant **Screen Recording** and **Accessibility** (called *Device Control and Data Access* on macOS 27) to the process that launches the server (Terminal for a manual run, the `node` binary under launchd).
+To run at login: `./accel/build-launcher.sh` builds `~/Applications/MacRD.app`, a tiny app that starts the server so macOS privacy grants
+attach to a stable app instead of `node` (whose path changes on every Homebrew upgrade). Copy `launchd/macrd-accel.plist.example` to
+`~/Library/LaunchAgents/local.macrd-accel.plist`, fix the paths, and `launchctl bootstrap gui/$(id -u)` it. Then allow **MacRD** in both lists
+below. A shell-launched server uses Terminal's grants instead, which do not apply to launchd jobs.
+
+1. Grant **Screen Recording** and **Accessibility** (called *Device Control and Data Access* on macOS 27) to the process that launches the server (Terminal for a manual run, MacRD.app under launchd).
 2. Add the `/fast` route from `cloudflared-config.example.yml` to the live tunnel config and restart `cloudflared`.
 3. On the iPad open `https://remote.example.com/fast/`, then Share -> Add to Home Screen for a full-screen app.
 4. For restrictive networks create a Cloudflare Realtime TURN key and set `CF_TURN_KEY_ID` and `CF_TURN_API_TOKEN` (or `TURN_URLS`,
