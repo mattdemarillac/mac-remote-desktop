@@ -95,7 +95,7 @@ attach to a stable app instead of `node` (whose path changes on every Homebrew u
 below. A shell-launched server uses Terminal's grants instead, which do not apply to launchd jobs.
 
 1. Grant **Screen Recording** and **Accessibility** (called *Device Control and Data Access* on macOS 27) to the process that launches the server (Terminal for a manual run, MacRD.app under launchd).
-2. Add the `/fast` route from `cloudflared-config.example.yml` to the live tunnel config and restart `cloudflared`.
+2. Use the ingress from `cloudflared-config.example.yml` for the live tunnel and restart `cloudflared`. It publishes only `/fast/*` and the login call; the Guacamole web app is no longer reachable from the internet (open it locally at `localhost:8080/guacamole`).
 3. On the iPad open `https://remote.example.com/fast/`, then Share -> Add to Home Screen for a full-screen app.
 4. For restrictive networks create a Cloudflare Realtime TURN key and set `CF_TURN_KEY_ID` and `CF_TURN_API_TOKEN` (or `TURN_URLS`,
    `TURN_USERNAME`, `TURN_CREDENTIAL`). Without TURN it is STUN only, which is direct-or-nothing: the page just reconnects, and Guacamole still works.

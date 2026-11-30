@@ -2,10 +2,9 @@
 tunnel: <TUNNEL_ID>
 credentials-file: /Users/<you>/.cloudflared/<TUNNEL_ID>.json
 ingress:
-  # WebRTC fast path (accel/): signaling + web client only. Video itself flows peer-to-peer over UDP, not through here.
+  # Only the WebRTC fast path (accel/) and its single login call are public. Video flows peer-to-peer over UDP, not through here.
+  # Guacamole itself stays local (127.0.0.1:8080): the accel server validates logins against it.
   - hostname: remote.example.com
-    path: ^/fast(/.*)?$
+    path: ^/(fast(/.*)?|guacamole/api/tokens)$
     service: http://localhost:8090
-  - hostname: remote.example.com
-    service: http://localhost:8080
   - service: http_status:404
