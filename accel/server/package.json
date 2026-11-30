@@ -1,0 +1,17 @@
+{
+  "name": "macrd-accel",
+  "version": "1.0.0",
+  "description": "WebRTC fast path for mac-remote-desktop",
+  "main": "server.mjs",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test abr.test.mjs && node selftest.mjs",
+    "build": "../build-host.sh"
+  },
+  "type": "module",
+  "dependencies": {
+    "node-datachannel": "^0.33.7",
+    "ws": "^8.23.1"
+  },
+  "private": true
+}

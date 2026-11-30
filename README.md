@@ -11,6 +11,12 @@ Reach your Mac's screen from a browser (an iPad, say) using open-source parts yo
 browser -> HTTPS (tunnel) -> Guacamole (127.0.0.1:8080) -> guacd -> macOS Screen Sharing (:5900)
 ```
 
+## Where it actually runs
+
+The live instance is **not** this checkout. It runs from `~/guacamole` (its own `.env`, `docker-compose.yml`, `init/`, and a copy of `auto-resolution.sh`),
+and the tunnel runs from `~/.cloudflared/config.yml`. This repo is the shareable template, so a change made here does nothing until it is copied across.
+Compose commands for the live stack must be run in `~/guacamole`; here they fail because there is no `.env`.
+
 ## Setup
 
 Requirements: Docker or OrbStack, Homebrew, a domain on Cloudflare (for the tunnel).
@@ -46,6 +52,55 @@ so the service crash-loops until you add them.
 between `LOCAL_RES` and `REMOTE_RES` (with a ~10 s grace period). Install via `launchd/auto-resolution.plist.example`.
 Needs `brew install displayplacer`. A bare `nc 127.0.0.1 5900` is enough to simulate a session when testing.
 
+## Fast path: WebRTC (`accel/`)
+
+Guacamole draws the screen as image tiles and ships them over one TCP WebSocket through the tunnel. On a high-latency or lossy
+link that design is the bottleneck, and no setting fixes it. `accel/` is a second route to the same Mac, built for that case.
+Guacamole stays: it is the login (with TOTP) and the fallback.
+
+```
+iPad Safari <== WebRTC, UDP, direct (P2P) or TURN ==> accel server <== pipes ==> macrd-host (Swift)
+     \__ login + signaling over the existing tunnel at /fast/ __/        ScreenCaptureKit -> VideoToolbox H.264
+```
+
+What it adds over Guacamole's VNC path:
+
+- **Hardware H.264 from the Mac's GPU** instead of VNC tiles re-encoded as PNG/JPEG: far fewer bytes for the same picture. Frames are only
+  produced when the screen changes, so an idle desktop uses about no bandwidth.
+- **Peer-to-peer media over UDP** (ICE with STUN hole punching, IPv6 direct when available). No TCP head-of-line blocking, and the video
+  no longer crosses the tunnel. **TURN fallback** (Cloudflare Realtime TURN or your own) for networks that block direct UDP.
+- **Adaptive bitrate and resolution** (`server/abr.mjs`): the iPad reports loss and freezes each second, the server watches RTT growth,
+  and it cuts bitrate fast, probes up slowly, and steps resolution down immediately but up only after it has held. Lost packets are
+  retransmitted (NACK) and the decoder is resynced with a keyframe when needed.
+- **Input on its own channels:** pointer moves ride an unordered, no-retransmit channel so a lost move is never waited for; clicks and
+  keys ride a reliable one. The cursor is drawn **locally on the iPad**, so it moves with zero network delay.
+- **iPad input:** direct touch mode by default (tap where you touch, long-press = right click, two-finger drag = scroll)
+  or trackpad mode (one finger moves, tap = click, two-finger tap = right click, tap-then-drag = drag), Apple Pencil, Magic Keyboard/trackpad, hardware and software keyboards (text is typed
+  layout-independently), sticky ⌘ ⌃ ⌥ ⇧ buttons, and a stats HUD showing direct vs relay, RTT, fps, bitrate and loss.
+- **Auth:** the page signs in against Guacamole's own `/api/tokens` (including the TOTP code), and the server re-validates the token with
+  Guacamole before it opens a session. Input messages are whitelisted and clamped (`server/input.mjs`) before they reach CGEvent.
+
+Setup (on the Mac):
+
+```sh
+./accel/build-host.sh                 # compile the Swift helper
+cd accel/server && npm install
+npm test                              # unit tests + a real end-to-end session on loopback (never moves your mouse)
+node server.mjs                       # or launchd/macrd-accel.plist.example to run at login
+```
+
+1. Grant **Screen Recording** and **Accessibility** (called *Device Control and Data Access* on macOS 27) to the process that launches the server (Terminal for a manual run, the `node` binary under launchd).
+2. Add the `/fast` route from `cloudflared-config.example.yml` to the live tunnel config and restart `cloudflared`.
+3. On the iPad open `https://remote.example.com/fast/`, then Share -> Add to Home Screen for a full-screen app.
+4. For restrictive networks create a Cloudflare Realtime TURN key and set `CF_TURN_KEY_ID` and `CF_TURN_API_TOKEN` (or `TURN_URLS`,
+   `TURN_USERNAME`, `TURN_CREDENTIAL`). Without TURN it is STUN only, which is direct-or-nothing: the page just reconnects, and Guacamole still works.
+
+Settings (environment): `FPS` (60), `MAX_WIDTH` (1920), `START_BITRATE` (3 Mbps), `MAX_BITRATE` (8 Mbps), `DISPLAY_ID`, `CURSOR=video` to
+draw the real macOS cursor in the video instead of locally, `ICE_PORT_BEGIN`/`ICE_PORT_END` to pin a UDP range you can forward.
+
+Known limits: one viewer at a time (a new one replaces the old); no audio, clipboard sync back to the iPad, or file transfer yet; the
+local cursor is always an arrow; Safari may claim some ⌘ shortcuts before the page sees them (use the on-screen ⌘ button).
+
 ## Security notes
 
 - Guacamole binds to `127.0.0.1` only; the tunnel is the only way in. Never publish port 8080 directly.
@@ -69,16 +124,6 @@ Needs `brew install displayplacer`. A bare `nc 127.0.0.1 5900` is enough to simu
   newest libwebsockets needs GnuTLS (pinned to v4.3.3), and the newest FreeRDP is a dev snapshot (`--enable-allow-freerdp-snapshots`).
 - A Retina panel offers no 1x display modes, so the VNC framebuffer is always 2x the "looks like" size.
 
-## Performance
-
-Measured on an Apple Silicon Mac: network to the tunnel edge ~13 ms, `guacd` ~16% CPU, `screensharingd` ~10% CPU,
-so neither the network nor the Mac was the bottleneck. Native `guacd` helped but did not fix lag. Remaining suspects and ideas:
-
-- Smaller framebuffer: lower the "looks like" resolution while connected (`REMOTE_RES`), or add a 1x virtual display
-  (e.g. BetterDisplay, not open source) and make it the main display while away.
-- Colour depth 16 and local cursor (`tune-vnc-connection.sql`).
-- A codec-based tool (for example [RustDesk](https://github.com/rustdesk/rustdesk), self-hostable) typically feels smoother than VNC in a browser.
-
 ## Files
 
 | File | Purpose |
@@ -91,6 +136,7 @@ so neither the network nor the Mac was the bottleneck. Native `guacd` helped but
 | `tune-vnc-connection.sql` | Colour depth and cursor tuning for the VNC connection |
 | `auto-resolution.sh` | Switch display size only during remote sessions |
 | `cloudflared-config.example.yml` | Tunnel ingress template |
+| `accel/` | WebRTC fast path: Swift capture/encode/input helper, Node server, adaptive bitrate, iPad web client |
 | `launchd/*.example` | Launch agent templates |
 
 ## License

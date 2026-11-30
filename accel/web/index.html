@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Mac">
+<meta name="referrer" content="no-referrer">
+<link rel="manifest" href="manifest.webmanifest">
+<title>Mac remote</title>
+<style>
+  :root { color-scheme: dark; --bar: rgba(28,28,32,.88); --fg: #f2f2f7; --accent: #0a84ff; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; -webkit-touch-callout: none; }
+  html, body { margin: 0; height: 100%; background: #000; color: var(--fg); font: 15px -apple-system, system-ui, sans-serif; overflow: hidden; overscroll-behavior: none; }
+  #stage { position: fixed; inset: 0; touch-action: none; user-select: none; -webkit-user-select: none; }
+  video { width: 100%; height: 100%; object-fit: contain; background: #000; display: block; }
+  #cursor { position: absolute; width: 18px; height: 26px; pointer-events: none; display: none; transform: translate(-2px,-2px);
+    filter: drop-shadow(0 1px 1.5px rgba(0,0,0,.6)); }
+  #bar { position: fixed; top: max(env(safe-area-inset-top), 6px); left: 50%; transform: translateX(-50%); display: flex; gap: 4px; padding: 4px;
+    background: var(--bar); border-radius: 14px; backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); z-index: 5; transition: opacity .25s; max-width: 96vw; overflow-x: auto; }
+  #bar.hide { opacity: .0; pointer-events: none; }
+  #bar button, #bar a { all: unset; cursor: pointer; padding: 8px 11px; border-radius: 10px; font-size: 14px; white-space: nowrap; color: var(--fg); }
+  #bar button.on { background: var(--accent); }
+  #hud { position: fixed; left: 8px; bottom: max(env(safe-area-inset-bottom), 6px); font: 12px ui-monospace, monospace; background: var(--bar); padding: 5px 9px;
+    border-radius: 8px; z-index: 5; display: none; white-space: pre; }
+  #route { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #8e8e93; margin-right: 6px; }
+  #route.p2p { background: #30d158; } #route.relay { background: #ff9f0a; }
+  #login, #msg { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; flex-direction: column; gap: 10px; background: #000; z-index: 10; }
+  #login.show, #msg.show { display: flex; }
+  #login form { display: flex; flex-direction: column; gap: 10px; width: min(320px, 86vw); }
+  input.f { font-size: 17px; padding: 12px; border-radius: 10px; border: 1px solid #3a3a3c; background: #1c1c1e; color: var(--fg); }
+  button.go { font-size: 17px; padding: 12px; border: 0; border-radius: 10px; background: var(--accent); color: #fff; }
+  #err { color: #ff453a; min-height: 1.2em; }
+  #kbd { position: fixed; left: -100px; top: 0; width: 20px; height: 20px; opacity: 0; }
+  a.alt { color: #8e8e93; font-size: 13px; }
+</style>
+</head>
+<body>
+<div id="stage">
+  <video id="v" autoplay muted playsinline disablepictureinpicture></video>
+  <svg id="cursor" viewBox="0 0 18 26"><path d="M2 2 L2 21 L7 16.5 L10.2 23.5 L13 22.3 L9.9 15.4 L16.5 15.2 Z" fill="#fff" stroke="#000" stroke-width="1.4" stroke-linejoin="round"/></svg>
+</div>
+<textarea id="kbd" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false"></textarea>
+
+<div id="bar" class="hide">
+  <button id="bKbd">Keyboard</button>
+  <button id="bMode">Trackpad</button>
+  <button data-mod="MetaLeft">⌘</button>
+  <button data-mod="ControlLeft">⌃</button>
+  <button data-mod="AltLeft">⌥</button>
+  <button data-mod="ShiftLeft">⇧</button>
+  <button data-key="Escape">Esc</button>
+  <button data-key="Tab">Tab</button>
+  <button id="bHud">Stats</button>
+  <button id="bFull">Full</button>
+  <a href="/guacamole/" id="bAlt">Guacamole</a>
+</div>
+<div id="perm" style="display:none;position:fixed;left:8px;right:8px;bottom:max(env(safe-area-inset-bottom),8px);z-index:9;background:#ff453a;color:#fff;padding:12px 14px;border-radius:12px;font-weight:600"></div>
+<div id="hud"><span id="route"></span><span id="hudText">connecting…</span></div>
+
+<div id="login"><form id="lf">
+  <h2 style="margin:0">Mac remote</h2>
+  <input class="f" id="u" placeholder="Guacamole username" autocomplete="username" autocapitalize="off">
+  <input class="f" id="p" type="password" placeholder="Password" autocomplete="current-password">
+  <input class="f" id="t" placeholder="6-digit code" inputmode="numeric" autocomplete="one-time-code" style="display:none">
+  <button class="go">Sign in</button><div id="err"></div>
+  <a class="alt" href="/guacamole/">Use standard Guacamole instead</a>
+</form></div>
+<div id="msg"><div id="msgText"></div><button class="go" id="retry" style="padding:10px 22px">Reconnect</button><a class="alt" href="/guacamole/">Use standard Guacamole instead</a></div>
+<script src="client.js" type="module"></script>
+</body>
+</html>
