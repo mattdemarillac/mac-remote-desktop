@@ -3,3 +3,16 @@
 node_modules/
 accel/bin/
 accel/data/
+.env*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+credentials*.json
+.DS_Store

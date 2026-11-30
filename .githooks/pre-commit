@@ -1,0 +1,28 @@
+#!/bin/sh
+# Stops secrets and sensitive files from being committed.
+# Enable once per clone:  git config core.hooksPath .githooks
+# Uses gitleaks if installed (brew install gitleaks), otherwise a built-in pattern check.
+set -eu
+fail=0
+
+# 1. Files that should never be committed (templates ending in .example are fine).
+bad=$(git diff --cached --name-only --diff-filter=ACMR \
+  | grep -E '(^|/)(\.env(\..*)?|secret|id_rsa|id_ed25519|credentials[^/]*\.json|[^/]*\.(pem|key|p12|pfx|db|db-shm|db-wal|sqlite3?))$' \
+  | grep -v -E '\.example$' || true)
+if [ -n "$bad" ]; then
+  echo "pre-commit: refusing to commit sensitive file(s):" >&2; echo "$bad" | sed 's/^/  /' >&2; fail=1
+fi
+
+# 2. Secrets inside the staged changes.
+if command -v gitleaks >/dev/null 2>&1; then
+  gitleaks git --staged --redact --no-banner || fail=1
+else
+  hits=$(git diff --cached -U0 --diff-filter=ACMR \
+    | grep -E -n '^\+.*(-----BEGIN [A-Z ]*PRIVATE KEY-----|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{50,}|xox[baprs]-[A-Za-z0-9-]{10,}|sk-[A-Za-z0-9]{32,}|eyJ[A-Za-z0-9_-]{20,}\.eyJ[A-Za-z0-9_-]{20,})' || true)
+  if [ -n "$hits" ]; then
+    echo "pre-commit: possible secret in staged changes (install gitleaks for a fuller scan):" >&2
+    echo "$hits" | cut -c1-60 | sed 's/^/  /' >&2; fail=1
+  fi
+fi
+
+[ "$fail" = 0 ] || { echo "pre-commit: blocked. If this is a false positive, fix the pattern in .gitleaks.toml rather than skipping the hook." >&2; exit 1; }
