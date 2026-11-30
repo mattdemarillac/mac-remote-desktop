@@ -58,12 +58,16 @@ export async function createAuth({ dataDir, publicUrl }) {
     },
     plugins: [
       username(),
-      twoFactor({ issuer: 'MacRD' }),
+      // No "trust this device": every password sign-in asks for the code. (A 1 second lifetime makes a trust useless even
+      // if a client asks for one.) Passkey sign-in is the convenient path, and it needs no code.
+      twoFactor({ issuer: 'MacRD', trustDeviceMaxAge: 1 }),
       passkey({ rpID: url.hostname, rpName: 'MacRD', origin: url.origin }),
     ],
   });
   const { runMigrations } = await getMigrations(auth.options);
   await runMigrations();
+  // Remove trust records created by earlier versions, so a device that was trusted before is asked for the code again.
+  try { db.exec("DELETE FROM verification WHERE identifier LIKE 'trust-device-%'"); } catch {}
   return auth;
 }
 

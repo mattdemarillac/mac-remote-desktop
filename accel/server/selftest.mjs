@@ -79,6 +79,14 @@ assert.equal((await post('/two-factor/verify-totp', { code: '000000' }, s.cookie
 const v = await post('/two-factor/verify-totp', { code: totp.generate() }, s.cookie);
 assert.equal(v.status, 200);
 const session = v.cookie || s.cookie;
+// "Trust this device" is disabled: even a client that asks for it must be asked for the code again next time
+s = await post('/sign-in/username', { username: 'tester', password: PW });
+const t1 = await post('/two-factor/verify-totp', { code: totp.generate(), trustDevice: true }, s.cookie);
+assert.equal(t1.status, 200);
+await sleep(1500);  // the trust lifetime is 1 second
+const again = await post('/sign-in/username', { username: 'tester', password: PW }, `${s.cookie}; ${t1.cookie}`);
+assert.equal(again.json.twoFactorRedirect, true, 'a trusted-device request must not skip the code');
+console.log('ok  trusted devices are off: the code is asked again even when a client requests trust');
 console.log('ok  TOTP required after password, wrong code refused, right code gives a session');
 
 // 3. authenticated websocket negotiates a WebRTC session

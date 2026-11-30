@@ -14,9 +14,9 @@ const errText = (r) => (r.status === 429 ? 'Too many attempts. Wait a few minute
 const err = (t = '') => { $('#err').textContent = t; };
 function showLogin(msg = '') {
   teardown(); wantRetry = false;
-  $('#login').classList.add('show'); twoStep = false; useBackup = false; $('#trust').checked = true;
+  $('#login').classList.add('show'); twoStep = false; useBackup = false;
   $('#t').placeholder = '6-digit code'; $('#t').setAttribute('inputmode', 'numeric'); $('#bk').textContent = 'Use a backup code instead';
-  for (const id of ['#u', '#p']) $(id).style.display = ''; for (const id of ['#t', '#trustRow', '#bk']) $(id).style.display = 'none';
+  for (const id of ['#u', '#p']) $(id).style.display = ''; for (const id of ['#t', '#bk']) $(id).style.display = 'none';
   $('#pk').style.display = WA?.browserSupportsWebAuthn?.() ? '' : 'none';
   err(msg);
 }
@@ -27,14 +27,14 @@ $('#lf').addEventListener('submit', async (e) => {
   e.preventDefault(); err();
   if (twoStep) {
     const code = $('#t').value.trim().replace(/\s/g, '');
-    const r = useBackup ? await api('/two-factor/verify-backup-code', { code, trustDevice: $('#trust').checked }) : await api('/two-factor/verify-totp', { code, trustDevice: $('#trust').checked });
+    const r = useBackup ? await api('/two-factor/verify-backup-code', { code }) : await api('/two-factor/verify-totp', { code });
     return r.ok ? loggedIn() : err(errText(r));
   }
   const r = await api('/sign-in/username', { username: $('#u').value.trim().toLowerCase(), password: $('#p').value });
   if (r.ok && r.data?.twoFactorRedirect) {
     twoStep = true;
     for (const id of ['#u', '#p', '#pk']) $(id).style.display = 'none';
-    for (const id of ['#t', '#trustRow', '#bk']) $(id).style.display = '';
+    for (const id of ['#t', '#bk']) $(id).style.display = '';
     $('#t').focus(); err('Enter the code from your authenticator app');
   } else if (r.ok) loggedIn(); else err(errText(r));
 });
