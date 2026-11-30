@@ -124,8 +124,11 @@ fi
 
 say "Starting"
 launchctl bootout "gui/$UID_/$LABEL" 2>/dev/null || true
+# bootout returns before the old job is fully gone; bootstrapping too early fails with "Input/output error".
+for i in 1 2 3 4 5 6 7 8 9 10; do launchctl print "gui/$UID_/$LABEL" >/dev/null 2>&1 || break; sleep 1; done
 : > "$LOG"
-launchctl bootstrap "gui/$UID_" "$PLIST"
+for i in 1 2 3 4 5; do launchctl bootstrap "gui/$UID_" "$PLIST" 2>/dev/null && break; sleep 2; done
+launchctl print "gui/$UID_/$LABEL" >/dev/null 2>&1 || { echo "could not load the login agent: $PLIST" >&2; exit 1; }
 for i in 1 2 3 4 5 6 7 8; do curl -fsS -m 2 -o /dev/null "http://127.0.0.1:$PORT/fast/healthz" 2>/dev/null && break; sleep 1; done
 curl -fsS -m 2 "http://127.0.0.1:$PORT/fast/healthz" >/dev/null 2>&1 && echo "server is up on 127.0.0.1:$PORT" || { echo "server did not start; see $LOG" >&2; exit 1; }
 sleep 1
