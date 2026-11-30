@@ -12,7 +12,7 @@
   "type": "module",
   "dependencies": {
     "@better-auth/passkey": "^1.7.29",
-    "@simplewebauthn/browser": "^13.3.0",
+    "@simplewebauthn/browser": "^14.0.0",
     "better-auth": "^1.7.29",
     "node-datachannel": "^0.33.7",
     "ws": "^8.23.1"
