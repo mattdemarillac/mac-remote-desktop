@@ -5,6 +5,7 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { spawn, execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
@@ -232,6 +233,26 @@ class Session {
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css', '.svg': 'image/svg+xml', '.webmanifest': 'application/manifest+json' };
 const webDir = path.join(here, '../web');
 
+// Cloudflare's Browser Cache TTL can override our headers and keep scripts in browsers for weeks, which left an iPad
+// running a stale client.js. Scripts are therefore referenced by content hash: a changed file is a new URL.
+const CSP = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'";
+const hashCache = new Map();
+function versioned(file) {
+  const st = fs.statSync(file), c = hashCache.get(file);
+  if (c && c.mtime === st.mtimeMs) return c.v;
+  const v = crypto.createHash('sha1').update(fs.readFileSync(file)).digest('hex').slice(0, 10);
+  hashCache.set(file, { mtime: st.mtimeMs, v });
+  return v;
+}
+function sendIndex(res) {
+  let html = fs.readFileSync(path.join(webDir, 'index.html'), 'utf8');
+  const assets = { 'client.js': path.join(webDir, 'client.js'), 'vendor/webauthn.js': path.join(here, 'node_modules/@simplewebauthn/browser/dist/bundle/index.umd.min.js') };
+  for (const [src, file] of Object.entries(assets)) if (fs.existsSync(file)) html = html.replace(`src="${src}"`, `src="${src}?v=${versioned(file)}"`);
+  res.writeHead(200, { 'Content-Type': MIME['.html'], 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'X-Frame-Options': 'DENY',
+    'Content-Security-Policy': CSP });
+  res.end(html);
+}
+
 function sendFile(res, file, headers) {  // a missing or unreadable file is a 404, never a crash
   if (!fs.existsSync(file)) { res.writeHead(404).end('not found'); return; }
   res.writeHead(200, headers);
@@ -239,24 +260,27 @@ function sendFile(res, file, headers) {  // a missing or unreadable file is a 40
 }
 
 const server = http.createServer(async (req, res) => {
-  let p = new URL(req.url, 'http://x').pathname;
+  const u = new URL(req.url, 'http://x');
+  let p = u.pathname;
+  const hasVersion = /^[0-9a-f]{10}$/.test(u.searchParams.get('v') || '');
   if (p.startsWith(BASE_PATH + '/')) return authHandler(req, res);
   if (p === cfg.base) { res.writeHead(301, { Location: cfg.base + '/' }).end(); return; }
   if (p.startsWith(cfg.base + '/')) p = p.slice(cfg.base.length);
   if (p === '/healthz') { res.writeHead(200).end('ok'); return; }
   if (p === '/') p = '/index.html';
+  if (p === '/index.html') return sendIndex(res);
   if (p === '/vendor/webauthn.js') {  // SimpleWebAuthn browser bundle, served locally (no CDN, no build step)
-    return sendFile(res, path.join(here, 'node_modules/@simplewebauthn/browser/dist/bundle/index.umd.min.js'), { 'Content-Type': MIME['.js'], 'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff' });
+    return sendFile(res, path.join(here, 'node_modules/@simplewebauthn/browser/dist/bundle/index.umd.min.js'), { 'Content-Type': MIME['.js'], 'Cache-Control': hasVersion ? 'public, max-age=31536000, immutable' : 'no-store', 'X-Content-Type-Options': 'nosniff' });
   }
   const file = path.normalize(path.join(webDir, p));
   if (!file.startsWith(webDir + path.sep) || !fs.existsSync(file) || !fs.statSync(file).isFile()) { res.writeHead(404).end('not found'); return; }
   res.writeHead(200, {
     'Content-Type': MIME[path.extname(file)] ?? 'application/octet-stream',
-    'Cache-Control': 'no-cache',
+    'Cache-Control': hasVersion ? 'public, max-age=31536000, immutable' : 'no-store',
     'X-Content-Type-Options': 'nosniff',
     'Referrer-Policy': 'no-referrer',
     'X-Frame-Options': 'DENY',
-    'Content-Security-Policy': "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'",
+    'Content-Security-Policy': CSP,
   });
   fs.createReadStream(file).on('error', () => res.destroy()).pipe(res);
 });

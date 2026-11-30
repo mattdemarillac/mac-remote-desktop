@@ -45,6 +45,18 @@ const wsTry = (cookie, origin = URL_) => new Promise((res) => {
   w.on('open', () => res({ ok: true, w })); w.on('unexpected-response', (_q, r) => res({ ok: false, status: r.statusCode })); w.on('error', () => {});
 });
 
+// 0. scripts are referenced by content hash, so a CDN or browser cache can never serve a stale client.js
+{
+  const html = await (await fetch(`${URL_}/fast/`)).text();
+  const m = /src="(client\.js\?v=[0-9a-f]{10})"/.exec(html);
+  assert.ok(m, 'index.html must reference client.js by content hash');
+  const js = await fetch(`${URL_}/fast/${m[1]}`);
+  assert.match(js.headers.get('cache-control'), /immutable/);
+  assert.equal((await fetch(`${URL_}/fast/client.js`)).headers.get('cache-control'), 'no-store');
+  assert.equal((await fetch(`${URL_}/fast/`)).headers.get('cache-control'), 'no-store');
+  console.log('ok  page references client.js by content hash; unversioned requests are never cached');
+}
+
 // 1. account rules
 assert.equal((await post('/sign-in/username', { username: 'tester', password: 'wrong wrong wrong' })).status, 401);
 assert.notEqual((await post('/sign-up/email', { email: 'x@macrd.invalid', password: 'password-123456', name: 'x' })).status, 200, 'public sign-up must be closed');
