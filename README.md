@@ -13,9 +13,14 @@ browser -> HTTPS (tunnel) -> Guacamole (127.0.0.1:8080) -> guacd -> macOS Screen
 
 ## Where it actually runs
 
-The live instance is **not** this checkout. It runs from `~/guacamole` (its own `.env`, `docker-compose.yml`, `init/`, and a copy of `auto-resolution.sh`),
-and the tunnel runs from `~/.cloudflared/config.yml`. This repo is the shareable template, so a change made here does nothing until it is copied across.
-Compose commands for the live stack must be run in `~/guacamole`; here they fail because there is no `.env`.
+The live instance runs **from this checkout**. `docker compose up -d` here is the live stack, `.env` (git-ignored) holds its settings, and the
+launch agents (`local.macrd-accel`, `local.auto-resolution`) point at scripts in this folder. The tunnel config stays in `~/.cloudflared/config.yml`.
+Edit, commit, and re-apply here; there is no second copy to keep in sync.
+
+- `docker-compose.yml` pins `name: guacamole`, so the database volume `guacamole_pgdata` is the same wherever the checkout lives. Without that pin
+  Compose names the project after the folder and a moved checkout silently starts an empty database.
+- Per-machine settings go in `.env`: `POSTGRES_PASSWORD`, `GUACD_IMAGE` (the native arm64 build), `TOTP_ENABLED`. Never commit it.
+- Back up the database before risky changes: `docker compose exec -T postgres pg_dump -U guacamole guacamole_db > backup.sql`.
 
 ## Setup
 
@@ -158,6 +163,7 @@ local cursor is always an arrow; Safari may claim some ⌘ shortcuts before the 
 | `set-admin-password.sh` | Replace the default admin password via the database |
 | `tune-vnc-connection.sql` | Colour depth and cursor tuning for the VNC connection |
 | `auto-resolution.sh` | Switch display size only during remote sessions |
+| `restore-resolution.sh` | Put the display back to its normal size by hand |
 | `cloudflared-config.example.yml` | Tunnel ingress template |
 | `accel/` | WebRTC fast path: Swift capture/encode/input helper, Node server, adaptive bitrate, iPad web client |
 | `accel/install.sh` | One-command setup: build, login agent, tunnel route, permission walkthrough |
