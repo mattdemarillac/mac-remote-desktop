@@ -115,8 +115,6 @@ Set these before running the installer, for example `FPS=30 ./accel/install.sh`.
 - Everything runs only while you are logged in, and the Mac must stay awake.
 - One viewer at a time. No audio or clipboard sync yet.
 - Remove the login agent with `./accel/install.sh --uninstall`. Run the tests with `cd accel/server && npm test`.
-- `docker-compose.yml`, `init-db.sh`, `set-admin-password.sh`, `auto-resolution.sh`, `build-guacd-arm64.sh`, `tune-vnc-connection.sql`
-  and `patches/` belong to the old Guacamole setup. The fast path does not use them.
 
 ## License
 

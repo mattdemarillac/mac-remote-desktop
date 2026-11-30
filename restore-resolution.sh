@@ -1,5 +1,5 @@
 #!/bin/zsh
-# Put the built-in display back to its normal "looks like" mode (use if auto-resolution.sh left it in the remote size).
+# Put the built-in display back to its normal "looks like" mode (use if the display was left in an unusual size).
 LOCAL_RES=${LOCAL_RES:-1920x1080}
 DP=${DP:-/opt/homebrew/bin/displayplacer}
 ID=${DISPLAY_ID:-$($DP list | awk '/Persistent screen id/ {print $4; exit}')}
