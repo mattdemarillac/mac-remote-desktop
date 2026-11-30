@@ -37,6 +37,7 @@ function readHidden(prompt) {
 
 async function newPassword() {
   const a = await readHidden('Password (12+ characters): ');
+  if (!process.stdin.isTTY && !a) throw new Error('no terminal to type a password in. Run this in Terminal.app (not a prompt without a terminal), or pipe it: read -rs P; printf %s "$P" | node users.mjs ' + cmd + ' ' + name);
   if (process.stdin.isTTY) { const b = await readHidden('Repeat password: '); if (a !== b) throw new Error('passwords do not match'); }
   return a;
 }
