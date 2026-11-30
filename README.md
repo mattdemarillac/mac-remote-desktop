@@ -120,7 +120,4 @@ Set these before running the installer, for example `FPS=30 ./accel/install.sh`.
 
 ## License
 
-[PolyForm Noncommercial 1.0.0](LICENSE). Free to use, change and share for personal and other noncommercial purposes
-(hobby use, research, education, charities). Commercial use needs separate permission.
-Versions published earlier under the MIT license stay MIT for those who already have them.
-Dependencies keep their own licenses.
+MIT
